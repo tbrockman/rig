@@ -96,7 +96,10 @@ budget, checked by the runner before a launch; hours and tokens are the
 watchdog's, checked before a launch and during a run, tokens summed from
 the harness's own event log by the harness's parser, which the guest build
 of rig carries for that. A subscription window needs the credential, so
-it is `rig agent watch`'s on the host, and the only budget that is.
+it is `rig agent watch`'s on the host, and the only budget that is. The
+watch reads the recorded manifest on every poll, so `rig apply -f` moves
+that budget and the thresholds under a running agent (`reconfigured`);
+the guest's budgets are fixed at `rig agent start`.
 
 The proxy could have been the one place for all of it: it sees every
 response from the provider, so token counts and rate-limit headers could

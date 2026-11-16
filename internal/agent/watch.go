@@ -21,20 +21,21 @@ type Field struct{ Key, Value string }
 // The events watch prints. The names and their fields are an interface:
 // scripts match on them.
 const (
-	EvWatching    = "watching"     // first line: unit, restarts, open-asks, pending
-	EvAskOpened   = "ask-opened"   // id, text
-	EvAskAnswered = "ask-answered" // id
-	EvDelivered   = "delivered"    // seq, kind, id, path (launch, hook, wait or inbox), to (lead or caller)
-	EvTamper      = "tamper"       // file, reason: an item the guest refused
-	EvIntegrity   = "integrity"    // file: an installed file no longer what rig wrote
-	EvDone        = "done"         // summary
-	EvUnit        = "unit"         // from, to
-	EvRestarts    = "restarts"     // from, to
-	EvStatus      = "status-changed"
-	EvUnreachable = "unreachable" // error: the probe failed; said once until it works again
-	EvReachable   = "reachable"
-	EvBudget      = "budget"   // reason: a budget fired and stopped the agent, session kept
-	EvWatchdog    = "watchdog" // reason: a run's limit cut it; it resumes with a note
+	EvWatching     = "watching"     // first line: unit, restarts, open-asks, pending
+	EvAskOpened    = "ask-opened"   // id, text
+	EvAskAnswered  = "ask-answered" // id
+	EvDelivered    = "delivered"    // seq, kind, id, path (launch, hook, wait or inbox), to (lead or caller)
+	EvTamper       = "tamper"       // file, reason: an item the guest refused
+	EvIntegrity    = "integrity"    // file: an installed file no longer what rig wrote
+	EvDone         = "done"         // summary
+	EvUnit         = "unit"         // from, to
+	EvRestarts     = "restarts"     // from, to
+	EvStatus       = "status-changed"
+	EvUnreachable  = "unreachable" // error: the probe failed; said once until it works again
+	EvReachable    = "reachable"
+	EvReconfigured = "reconfigured" // usage-budget, usage-threshold: the recorded manifest changed and the watch took it
+	EvBudget       = "budget"       // reason: a budget fired and stopped the agent, session kept
+	EvWatchdog     = "watchdog"     // reason: a run's limit cut it; it resumes with a note
 
 	// The soft thresholds (thresholds.go): state is crossed or cleared.
 	EvIdle        = "idle"         // state, age, limit: no new commit on the workdir's branch

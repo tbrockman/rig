@@ -425,7 +425,8 @@ func (a *app) agentWatchCmd() *cobra.Command {
 			"  unit            from, to: the unit's state\n" +
 			"  restarts        from, to\n" +
 			"  status-changed  STATUS.md changed\n" +
-			"  unreachable     error: the read failed (once, until it works again: reachable)\n\n" +
+			"  unreachable     error: the read failed (once, until it works again: reachable)\n" +
+			"  reconfigured    usage-budget, usage-threshold: rig apply -f changed guest.agent, and the watch took it\n\n" +
 			"The manifest's guest.agent.watch thresholds, each when crossed and when\n" +
 			"cleared (state=crossed|cleared), with the value and the limit:\n" +
 			"  idle            age, limit: no new commit on the workdir's branch\n" +
@@ -435,7 +436,9 @@ func (a *app) agentWatchCmd() *cobra.Command {
 			"  forward-down    port, reason: a declared forward with no holder here or no listener there (forward-up when it is back)\n" +
 			"  sent            threshold, id: the message guest.agent.watch.on named for a crossing was queued\n" +
 			"A usage budget (guest.agent.budgets.usage) is judged here too, since it\n" +
-			"needs the credential: crossing it stops the agent as rig agent stop would.\n\n" +
+			"needs the credential: crossing it stops the agent as rig agent stop would.\n" +
+			"The watch reads the recorded manifest on every poll, so rig apply -f changes\n" +
+			"that budget and the thresholds without restarting the watch or the agent.\n\n" +
 			"--exec runs a command for each event, through sh -c, with the line in\n" +
 			"RIG_EVENT, the event name in RIG_EVENT_TYPE and the VM in RIG_VM; for\n" +
 			"example, a desktop notification:\n" +
@@ -469,6 +472,19 @@ func (a *app) agentWatchCmd() *cobra.Command {
 				inst, _, err := a.c.Instance(name)
 				raw := ""
 				if err == nil {
+					// What rig apply -f recorded since the last poll takes
+					// effect here. A record that will not parse is said
+					// once, and the watch goes on with the one it had.
+					switch changed, rerr := w.refresh(inst); {
+					case rerr != nil && rerr.Error() != w.recordErr:
+						w.recordErr = rerr.Error()
+						emit(agent.NewEvent(agent.EvUnreachable, "error", "config: "+rerr.Error()))
+					case rerr == nil:
+						w.recordErr = ""
+						if changed {
+							emit(agent.NewEvent(agent.EvReconfigured, w.limits()...))
+						}
+					}
 					raw, err = a.exec(name, agent.StatusProbeWith(w.probe))
 				}
 				switch {
@@ -528,6 +544,9 @@ type watcher struct {
 	lastQuota  time.Time
 	cached     *agent.Quota
 	quotaErr   string // said once, until it changes
+	recorded   string // the instance keys the fields above were read from
+	loaded     bool   // refresh has succeeded once
+	recordErr  string // a record that would not parse, said once
 }
 
 func (a *app) newWatcher(name string) (*watcher, error) {
@@ -535,20 +554,46 @@ func (a *app) newWatcher(name string) (*watcher, error) {
 	if err != nil {
 		return nil, err
 	}
+	w := &watcher{a: a, name: name, harness: h}
+	if _, err := w.refresh(inst); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// refresh takes the budgets, thresholds and probe options from what the
+// instance records now, and says whether they differ from what the watcher
+// held. The watch calls it on every poll, so a `rig apply -f` that raises a
+// usage budget or a threshold reaches a running watch without a restart.
+// A record that does not parse leaves the watcher as it was.
+//
+// The harness is not re-read: it changes only with a new agent, which a
+// watch does not outlive usefully anyway.
+func (w *watcher) refresh(inst *incus.Instance) (bool, error) {
+	// Everything derived below comes from these keys, so comparing them is
+	// comparing the result, without decoding JSON every few seconds.
+	recorded := strings.Join([]string{
+		inst.Config[agentKey], inst.Config[agent.HarnessKey], inst.Config[forwardsKey],
+		agent.RecordedOptions(inst.Config).Workdir, inst.Config[creds.InstanceKey],
+	}, "\x00")
+	if w.loaded && recorded == w.recorded {
+		return false, nil
+	}
 	spec, err := recordedAgent(inst)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	forwards, err := recordedForwards(inst)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	return &watcher{
-		a: a, name: name, harness: h, spec: spec,
-		probe:      probeOpts(inst, spec),
-		thresholds: thresholdsOf(spec, forwards),
-		envFile:    inst.Config[creds.InstanceKey],
-	}, nil
+	changed := w.loaded
+	w.spec = spec
+	w.probe = probeOpts(inst, spec)
+	w.thresholds = thresholdsOf(spec, forwards)
+	w.envFile = inst.Config[creds.InstanceKey]
+	w.recorded, w.loaded = recorded, true
+	return changed, nil
 }
 
 // probeOpts is what the probe needs of the run: the workdir the last start
@@ -580,6 +625,20 @@ func thresholdsOf(spec manifest.Agent, forwards []int) agent.Thresholds {
 		}
 	}
 	return t
+}
+
+// limits is the usage limits in force, for the line that says the watch
+// took new ones: the budget that stops the agent and the threshold that
+// only reports.
+func (w *watcher) limits() []string {
+	var kv []string
+	if b := w.spec.Budgets; b != nil && b.Usage != nil {
+		kv = append(kv, "usage-budget", fmt.Sprintf("%s:%.0f%%", b.Usage.Window, b.Usage.Max*100))
+	}
+	if u := w.thresholds.Usage; u != nil {
+		kv = append(kv, "usage-threshold", fmt.Sprintf("%s:%.0f%%", u.Window, u.Max*100))
+	}
+	return kv
 }
 
 // wantsQuota is whether anything in the manifest asks about a window.

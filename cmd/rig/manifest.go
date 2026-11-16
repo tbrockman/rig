@@ -310,7 +310,7 @@ func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
 			changes = append(changes, "note: guest.agent changed, so the options recorded by the last rig agent start are cleared; the next start reads the file")
 		}
 		if inst.Running() && inst.Config[agent.SessionKey] != "" {
-			changes = append(changes, "note: a running agent keeps its settings; rig agent stop "+name+" && rig agent start "+name+" applies the file's")
+			changes = append(changes, "note: a running agent keeps the settings it started with (model, timeouts, the hours, tokens and restarts budgets); rig agent stop "+name+" && rig agent start "+name+" applies the file's. rig agent watch takes budgets.usage and watch: at its next poll")
 		}
 	}
 	if inst.Running() && inst.Config[forwardsKey] != want[forwardsKey] {
