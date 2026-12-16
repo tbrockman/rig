@@ -102,6 +102,14 @@ fi
 # `rig verify` proves from inside the guest.
 export IS_SANDBOX=1
 
+# In print mode claude waits ten minutes after the lead's last turn for
+# background tasks (helpers, background commands), then stops them all and
+# exits 0: "Background tasks still running 10m after the last turn; stopping
+# them." A lead that ends its turn to wait for seven helpers loses all seven
+# and the run with them, since the unit does not restart a clean exit. 0 is
+# no ceiling: the run then ends when the work does, or at the watchdog's.
+export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0
+
 # --- the channel to the operator ------------------------------------------
 # The guest build of rig verifies everything the operator sends against
 # operator.pub; the private key never enters the guest. Without it nothing can
