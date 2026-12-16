@@ -441,6 +441,34 @@ func TestReturnLeavesAWorkingDeviceAlone(t *testing.T) {
 	}
 }
 
+// The socket directories have to be right before the display manager starts,
+// since its login screen makes them itself when they are missing. Failing to
+// restore them is not a reason to leave the host without a desktop.
+func TestReturnRestoresSocketDirsBeforeStartingTheUnit(t *testing.T) {
+	for _, exit := range []string{"0", "1"} {
+		dev := fakeDevice(t, pci)
+		boundTo(t, dev, "nvidia")
+		bin := t.TempDir()
+		log := filepath.Join(bin, "log")
+		for name, code := range map[string]string{"systemctl": "0", "systemd-tmpfiles": exit} {
+			script := "#!/bin/sh\necho " + name + " \"$@\" >> " + log + "\nexit " + code + "\n"
+			if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", bin)
+		if err := (Spec{PCI: pci, Unit: "display-manager"}).Return(); err != nil {
+			t.Fatalf("systemd-tmpfiles exit %s: %v", exit, err)
+		}
+		b, _ := os.ReadFile(log)
+		want := "systemd-tmpfiles --create --boot --prefix=/tmp/.X11-unix --prefix=/tmp/.ICE-unix\n" +
+			"systemctl start display-manager\n"
+		if !strings.HasPrefix(string(b), want) {
+			t.Errorf("systemd-tmpfiles exit %s: ran\n%swant first\n%s", exit, b, want)
+		}
+	}
+}
+
 // fakeDevNodes points the package at an empty /dev and an nvidia driver
 // that has the card as minor, when minor is set, and returns the /dev.
 func fakeDevNodes(t *testing.T, minor string) string {

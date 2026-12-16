@@ -2,8 +2,8 @@
 //
 // It is the only code in the project that touches the host itself, needs
 // root, and can take the display out from under the person running it. The
-// privileged half does sysfs, systemctl, and signals to the processes holding
-// a device, and nothing else, so the code running as root is as small as it
+// privileged half does sysfs, systemctl, the X11 socket directories a display
+// manager needs, and signals to the processes holding a device, and nothing else, so the code running as root is as small as it
 // can be; discovery, and the guard that refuses while a VM still holds the
 // device, happen unprivileged in the caller.
 //
@@ -95,6 +95,9 @@ func (s Spec) Return() error {
 	}
 
 	if s.Unit != "" {
+		if err := restoreSocketDirs(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: %v\nIf logging in returns to the login screen, check who owns /tmp/.X11-unix: it must be root.\n", err)
+		}
 		fmt.Printf("starting %s...\n", s.Unit)
 		if err := exec.Command("systemctl", "start", s.Unit).Run(); err != nil {
 			return fmt.Errorf("starting %s: %w", s.Unit, err)
@@ -102,6 +105,22 @@ func (s Spec) Return() error {
 		fmt.Println("\nIf your monitor is on this device, switch it to that input.")
 	}
 	s.Status()
+	return nil
+}
+
+// restoreSocketDirs puts back the X11 socket directories systemd makes at boot.
+//
+// Its daily clean of /tmp deletes them once idle, 10 days by default, which a
+// display manager stopped while a VM has the card reaches. The login screen
+// then makes /tmp/.X11-unix as its own user, and every session after it
+// aborts on the wrong owner. This applies the distribution's own rule, which
+// also corrects the owner of a directory that exists, and empties nothing.
+func restoreSocketDirs() error {
+	out, err := exec.Command("systemd-tmpfiles", "--create", "--boot",
+		"--prefix=/tmp/.X11-unix", "--prefix=/tmp/.ICE-unix").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("restoring the X11 socket directories: %w: %s", err, strings.TrimSpace(string(out)))
+	}
 	return nil
 }
 
