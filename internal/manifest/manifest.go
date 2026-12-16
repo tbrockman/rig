@@ -248,7 +248,8 @@ type Agent struct {
 	Budgets *Budgets `yaml:"budgets,omitempty"`
 	// Soft thresholds. Each crossing and clearing is a `rig agent watch`
 	// event and a line in `rig agent status --full`; on: may add a message.
-	// Nothing here stops the agent.
+	// Nothing here stops the agent. `rig agent start` leaves the watcher
+	// that sends them (rig-watch-<vm>).
 	Watch *Watch `yaml:"watch,omitempty"`
 }
 
@@ -263,7 +264,8 @@ type Budgets struct {
 	// included, summed from the harness's own event log.
 	Tokens int64 `yaml:"tokens,omitempty"`
 	// A subscription window's utilization, where the credential has one (an
-	// OAuth login; an API key has none); read from the provider on the host.
+	// OAuth login; an API key has none); read from the provider on the
+	// host, by a watcher `rig agent start` leaves there (rig-watch-<vm>).
 	Usage *Usage `yaml:"usage,omitempty"`
 	// Restarts since `rig agent start`, turn boundaries included; beyond
 	// this the unit is not restarted again. Distinct from the burst limit

@@ -21,6 +21,35 @@ type Quota struct {
 	Source  string // whose credential answered (QuotaRequest.Source)
 }
 
+// LoggedQuota is a harness whose own event log carries the provider's
+// windows, as its last response reported them: a second source for a quota,
+// for when no credential on this host can ask the provider (a setup-token
+// lacks the scope, and a host login expires when nobody is logged in to
+// refresh it). It is the agent's own credential's number, with no
+// credential needed to read it, and it is the guest's word: as trustworthy
+// as the token count the same log gives, and no more. LastQuotaCmd is a
+// guest command printing the newest such event, or nothing; QuotaFromLog
+// parses it, dropping a window whose reset time has passed, since what the
+// log says of it is the window before.
+type LoggedQuota interface {
+	LastQuotaCmd() string
+	QuotaFromLog(out string, now time.Time) (*Quota, bool)
+}
+
+// ReportedQuota is a harness whose provider states the windows in the
+// headers of its ordinary responses: a third source for a quota, and the
+// only one that is this host's own observation. When the credential is
+// proxied, rig's plugin writes those headers to the proxy's log for every
+// response to a request that carried the real value (internal/proxy,
+// report.go): the agent cannot write there, and cannot use the credential
+// without passing there. QuotaReport names the host that answers and the
+// prefix of the header names; QuotaFromHeaders parses one response's,
+// dropping a window whose reset time has passed.
+type ReportedQuota interface {
+	QuotaReport() (host, prefix string)
+	QuotaFromHeaders(headers map[string]string, now time.Time) (*Quota, bool)
+}
+
 // Window is one rate-limit window: five_hour, seven_day, and whatever else
 // the provider reports.
 type Window struct {

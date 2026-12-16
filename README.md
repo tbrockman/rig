@@ -150,11 +150,11 @@ rig delete -f rig.yaml           # remove it; its volumes stay unless --volumes
 | `guest.agent.budgets` | Hard limits. Crossing one stops the agent the way `rig agent stop` does, at once, with a BUDGET marker saying which fired and at what value; the session is kept, so raising the budget and running `rig agent start` resumes it where it stopped. |
 | `guest.agent.budgets.hours` | Wall-clock hours since `rig agent start`, restarts included. |
 | `guest.agent.budgets.tokens` | Tokens consumed over the session, in and out, cache reads and writes included, summed from the harness's own event log. |
-| `guest.agent.budgets.usage` | A subscription window's utilization, where the credential has one (an OAuth login; an API key has none); read from the provider on the host. |
+| `guest.agent.budgets.usage` | A subscription window's utilization, where the credential has one (an OAuth login; an API key has none); read from the provider on the host, by a watcher `rig agent start` leaves there (rig-watch-&lt;vm&gt;). |
 | `guest.agent.budgets.usage.window` | five_hour or seven_day. |
 | `guest.agent.budgets.usage.max` | The fraction of the window, above 0 and at most 1: 0.9 is 90%. |
 | `guest.agent.budgets.restarts` | Restarts since `rig agent start`, turn boundaries included; beyond this the unit is not restarted again. Distinct from the burst limit that stops a flapping unit within the hour. |
-| `guest.agent.watch` | Soft thresholds. Each crossing and clearing is a `rig agent watch` event and a line in `rig agent status --full`; on: may add a message. Nothing here stops the agent. |
+| `guest.agent.watch` | Soft thresholds. Each crossing and clearing is a `rig agent watch` event and a line in `rig agent status --full`; on: may add a message. Nothing here stops the agent. `rig agent start` leaves the watcher that sends them (rig-watch-&lt;vm&gt;). |
 | `guest.agent.watch.idle_minutes` | Minutes with no new commit on the branch checked out in the workdir. |
 | `guest.agent.watch.unit_minutes` | Minutes a transient unit the agent started (systemd-run: a dev server, a build) has been running. |
 | `guest.agent.watch.units` | A glob naming which transient units count, such as "mono-*". Every transient service but rig's own when left out. |
@@ -201,6 +201,12 @@ The flags to `rig agent start` can live in the manifest instead, under
 the run watchdogs, and two things only the file can say, `budgets` (hard
 limits that stop the agent, session kept) and `watch` (soft thresholds that
 become `rig agent watch` events, each optionally with a message to send).
+A usage budget and the thresholds' messages are acted on from this host, by
+a watcher `rig agent start` leaves as the user unit `rig-watch-<vm>` until
+the agent or the VM stops. With the credential proxied (`guest.proxy`), the
+windows are read from the proxy's own log of what the provider answered the
+agent, which the agent cannot alter; otherwise the provider is asked with a
+credential on this host, and failing that the agent's event log is believed.
 `guest.forwards` lists guest ports `rig start` carries to this host's
 loopback over vsock, held for as long as the VM runs; `guest.ports` is for a
 port other machines must reach.

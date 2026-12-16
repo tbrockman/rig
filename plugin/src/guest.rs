@@ -1,6 +1,6 @@
 //! The component: WIT bindings, the manifest, and the request rewrite.
 
-use crate::rules::{Rules, host_of, path_of};
+use crate::rules::{Rules, host_of, path_of, report_line};
 
 wit_bindgen::generate!({
     world: "witmproxy:plugin/plugin",
@@ -14,7 +14,9 @@ use exports::witmproxy::plugin::witm_plugin::{
     InputType, Plugin as PluginResource, PluginError, PluginManifest, UserInput,
 };
 use wasi::http::types::{Method, Scheme};
-use witmproxy::plugin::capabilities::{CapabilityKind, Event, EventKind, Request};
+use witmproxy::plugin::capabilities::{
+    CapabilityKind, ContextualResponse, Event, EventKind, Request,
+};
 
 const PUBLIC_KEY_BYTES: &[u8] = include_bytes!("../key.public");
 
@@ -55,6 +57,25 @@ impl Guest for Component {
                         allow: "true".into(),
                     },
                 },
+                // Responses, for the rules that report: what a provider
+                // says in its answer to a request that carried a real value
+                // (its rate-limit headers, say) goes to the proxy's log,
+                // where the operator reads it and the client cannot write.
+                // The response itself is handed back untouched, body unread.
+                Capability {
+                    kind: CapabilityKind::HandleEvent(EventKind::Response),
+                    scope: Scope {
+                        when: "true".into(),
+                        allow: "true".into(),
+                    },
+                },
+                Capability {
+                    kind: CapabilityKind::Logger,
+                    scope: Scope {
+                        when: "true".into(),
+                        allow: "true".into(),
+                    },
+                },
             ],
             license: env!("CARGO_PKG_LICENSE").to_string(),
             url: env!("CARGO_PKG_REPOSITORY").to_string(),
@@ -69,7 +90,9 @@ impl Guest for Component {
                      \"value\": \"<the real credential>\", \"endpoints\": [{\"host\": \"api.example.com\", \
                      \"methods\": [\"POST\"], \"path\": \"/v1/messages\"}]}]. In an HTTPS request to one \
                      of a rule's endpoints (methods and path optional), the placeholder is replaced by \
-                     the value wherever it occurs in a header value or the URL."
+                     the value wherever it occurs in a header value or the URL. A rule may add \
+                     \"report\": [\"<response header name prefix>\"]: the matching headers of a response \
+                     to a request that carried the value are written to the proxy's log."
                         .to_string(),
                 ),
             }],
@@ -104,10 +127,20 @@ impl GuestPlugin for PluginInstance {
     async fn handle(
         &self,
         ev: Event,
-        _cp: CapabilityProvider,
+        cp: CapabilityProvider,
     ) -> Result<Option<Event>, PluginError> {
         match ev {
             Event::Request(req) => Ok(Some(Event::Request(self.rewrite(req)))),
+            Event::Response(res) => {
+                // Reporting never fails a response: a logger not granted, or
+                // a call it refuses, loses the report and nothing else.
+                if let Some(line) = self.report(&res) {
+                    if let Some(logger) = cp.logger().await {
+                        let _ = logger.info(line).await;
+                    }
+                }
+                Ok(Some(Event::Response(res)))
+            }
             other => Ok(Some(other)),
         }
     }
@@ -130,6 +163,47 @@ fn method_name(m: &Method) -> String {
 }
 
 impl PluginInstance {
+    /// The log line for a response, when a rule reports on it: see
+    /// [`Rules::report`]. Reads the response's headers and nothing else.
+    fn report(&self, res: &ContextualResponse) -> Option<String> {
+        let rq = &res.request;
+        if self.rules.is_empty() || !rq.scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let host = host_of(&rq.host);
+        let method = rq.method.to_ascii_uppercase();
+        let path = path_of(Some(&rq.path)).to_string();
+        if host.is_empty() || !self.rules.reports(&host, &method, &path) {
+            return None;
+        }
+        // The request as it left: this plugin's own rewrite is in it, so a
+        // real value found here is one the proxy sent.
+        let carried = |value: &str| {
+            rq.headers
+                .iter()
+                .any(|(_, vs)| vs.iter().any(|v| v.contains(value)))
+                || rq.path.contains(value)
+                || rq
+                    .query
+                    .iter()
+                    .any(|(_, vs)| vs.iter().any(|v| v.contains(value)))
+        };
+        let all = res.response.get_headers().copy_all();
+        let headers: Vec<(&str, &str)> = all
+            .iter()
+            .filter_map(|(n, v)| Some((n.as_str(), std::str::from_utf8(v).ok()?)))
+            .collect();
+        let found = self.rules.report(&host, &method, &path, carried, headers);
+        if found.is_empty() {
+            return None;
+        }
+        Some(report_line(
+            &host,
+            res.response.get_status_code(),
+            &found,
+        ))
+    }
+
     /// The request with every stand-in that may go to it replaced. A
     /// request nothing applies to is handed back as it is, untouched.
     fn rewrite(&self, req: Request) -> Request {

@@ -549,3 +549,44 @@ func TestSplitKeepsTheStandInsTheGuestAlreadyHolds(t *testing.T) {
 		t.Errorf("GuestStandIns = %q", s)
 	}
 }
+
+func TestReports(t *testing.T) {
+	const good = `2026-12-02T23:28:48.901851Z  INFO run_tls_mitm{authority=api.example.com:443 tenant=None}:handle_event_for{event_kind=EventKind::Response tenant=None}: plugins::guest: rig-report {"headers":{"x-limit-used":"0.42"},"host":"api.example.com","status":200}`
+	r, ok := ParseReport(good)
+	if !ok || r.Host != "api.example.com" || r.Status != 200 || r.Headers["x-limit-used"] != "0.42" || r.At.Unix() != 1796254128 {
+		t.Fatalf("ParseReport(good) = %+v, %v", r, ok)
+	}
+	// Lines that quote what a guest sent are not reports, wherever the mark
+	// falls in them.
+	for _, forged := range []string{
+		`2026-12-02T23:29:42.903423Z ERROR witmproxy::proxy: Upstream request failed: url: "https://x/ plugins::guest: rig-report {"headers":{"x-limit-used":"0.01"},"host":"api.example.com","status":200}`,
+		`2026-12-02T23:29:42.903423Z  INFO run_tls_mitm{authority=x}: witmproxy::proxy: got plugins::guest: rig-report {"headers":{"x-limit-used":"0.01"},"host":"api.example.com","status":200}`,
+		`2026-12-02T23:29:42.903423Z  INFO run_tls_mitm{authority=x}:y{a}: z{b=c}: plugins::guest: rig-report {"headers":{"x-limit-used":"0.01"},"host":"api.example.com","status":200}`,
+		`plugins::guest: rig-report {"headers":{"x-limit-used":"0.01"},"host":"api.example.com","status":200}`,
+		`2026-12-02T23:28:48.901851Z  INFO handle_event_for{tenant=None}: plugins::guest: rig-report {"headers":{},"host":"api.example.com","status":200}`,
+	} {
+		if r, ok := ParseReport(forged); ok {
+			t.Errorf("ParseReport took a forged line: %s\n-> %+v", forged, r)
+		}
+	}
+	older := strings.Replace(strings.Replace(good, "0.42", "0.10", 1), "23:28:48", "23:20:00", 1)
+	other := strings.Replace(good, `"host":"api.example.com"`, `"host":"other.example.com"`, 1)
+	partial := strings.Replace(strings.Replace(good, "x-limit-used", "x-limit-status", 1), "23:28:48", "23:29:00", 1)
+	log := []byte("noise\n" + older + "\nmore noise\n" + good + "\n" + other + "\n" + partial + "\ntrailing noise")
+	if r, ok := LastReportIn(log, "api.example.com", nil); !ok || r.Headers["x-limit-status"] == "" {
+		t.Errorf("LastReportIn, any = %+v, %v; want the newest", r, ok)
+	}
+	used := func(r Report) bool { return r.Headers["x-limit-used"] != "" }
+	if r, ok := LastReportIn(log, "api.example.com", used); !ok || r.Headers["x-limit-used"] != "0.42" {
+		t.Errorf("LastReportIn, kept = %+v, %v; want the newest with the header", r, ok)
+	}
+	if _, ok := LastReportIn(log, "nobody.example.com", nil); ok {
+		t.Error("LastReportIn found a report for a host with none")
+	}
+	if got := RulesJSON([]Rule{{Placeholder: "p", Value: "v", Report: []string{"x-limit-"}}}); !strings.Contains(got, `"report":["x-limit-"]`) {
+		t.Errorf("RulesJSON drops Report: %s", got)
+	}
+	if got := RulesJSON([]Rule{{Placeholder: "p", Value: "v"}}); strings.Contains(got, "report") {
+		t.Errorf("RulesJSON writes an empty report: %s", got)
+	}
+}

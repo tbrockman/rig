@@ -102,6 +102,20 @@ func (a *app) injectCredentials(name, envFile string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// What the provider answers about a credential it gets from this proxy
+	// is the proxy's to report: the harness names the headers its quota
+	// comes in, and a rule that may reach that host reports them.
+	if rh, ok := h.(agent.ReportedQuota); ok {
+		host, prefix := rh.QuotaReport()
+		for i := range rules {
+			for _, e := range rules[i].Endpoints {
+				if e.Host == host {
+					rules[i].Report = []string{prefix}
+					break
+				}
+			}
+		}
+	}
 	guestEnv = append(guestEnv, proxy.GuestEnv(pi.ProxyURL(), h.TrustEnv(proxy.GuestCA, proxy.GuestBundle))...)
 	if err := a.proxyGrant(inst, pi, rules); err != nil {
 		return 0, err

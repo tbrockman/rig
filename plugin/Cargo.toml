@@ -1,9 +1,9 @@
 [package]
 name = "rig-witmproxy-plugin"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Theodore Brockman"]
-description = "rig's witmproxy plugin: puts a guest's real credentials into requests to the endpoints its manifest grants, in place of the stand-ins the guest holds"
+description = "rig's witmproxy plugin: puts a guest's real credentials into requests to the endpoints its manifest grants, in place of the stand-ins the guest holds, and reports what the provider answers about them"
 license = "AGPL-3.0-only"
 repository = "https://github.com/tbrockman/rig"
 publish = false

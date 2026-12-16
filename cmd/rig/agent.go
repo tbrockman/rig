@@ -189,7 +189,7 @@ func (a *app) agentStartCmd() *cobra.Command {
 			// crossed would have the watch stop the agent at its first poll,
 			// so refuse here, where the operator is, and name the reset.
 			if b := spec.Budgets; b != nil && b.Usage != nil {
-				if q, ok, err := a.quotaOf(inst.Config[creds.InstanceKey], h); err == nil && ok {
+				if q, ok, err := a.quotaOf(name, inst.Config[creds.InstanceKey], h); err == nil && ok {
 					if w, found := q.Window(b.Usage.Window); found && w.Utilization > b.Usage.Max {
 						return fmt.Errorf("the usage budget is already crossed: %s window at %.0f%% of %.0f%% (from %s), resets %s.\n"+
 							"  Wait for the reset, or raise guest.agent.budgets.usage in rig.yaml and rig apply -f",
@@ -372,6 +372,7 @@ func (a *app) agentStartCmd() *cobra.Command {
 				note("--until-done: a clean exit resumes instead of stopping, until the agent creates %s",
 					agent.DonePath)
 			}
+			startWatch(name, spec)
 			note("watch it:  rig agent status %s   (or: rig agent watch %s)", name, name)
 			return nil
 		},
@@ -402,7 +403,8 @@ func manifestDefaults(a manifest.Agent) agent.StartOptions {
 	}
 }
 
-// describeBudgets is the guest-enforced budgets in a line, "" for none.
+// describeBudgets is the budgets in a line, "" for none: the guest's own,
+// and the usage window, which the host's watcher judges (watchunit.go).
 func describeBudgets(a manifest.Agent) string {
 	if a.Budgets == nil {
 		return ""
@@ -418,7 +420,7 @@ func describeBudgets(a manifest.Agent) string {
 		parts = append(parts, fmt.Sprintf("%d restarts", a.Budgets.Restarts))
 	}
 	if a.Budgets.Usage != nil {
-		parts = append(parts, fmt.Sprintf("%s window at %.0f%% (judged by rig agent watch on this host)", a.Budgets.Usage.Window, a.Budgets.Usage.Max*100))
+		parts = append(parts, fmt.Sprintf("%s window at %.0f%% (judged on this host, by the watcher rig agent start leaves)", a.Budgets.Usage.Window, a.Budgets.Usage.Max*100))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -534,6 +536,13 @@ func (a *app) agentStatusCmd() *cobra.Command {
 			row("session", inst.Config[agent.SessionKey])
 			row("restarts", p.Restarts)
 			row("started with", describeOptions(agent.RecordedOptions(inst.Config)))
+			// A limit only this host can act on, with nothing here acting on
+			// it, is the first thing an operator needs to hear after the unit.
+			if spec, err := recordedAgent(inst); err == nil {
+				if text, _ := watchRow(name, spec, p.Active == "active"); text != "" {
+					row("watched", text)
+				}
+			}
 
 			// Whether the agent thinks it is finished, from the marker it sets
 			// itself. Under --until-done this is the difference between "it
@@ -692,7 +701,7 @@ func (a *app) printFull(name string, w *watcher, p agent.Probe) {
 	default:
 		row("consumption", c.String())
 	}
-	q, ok, err := a.quotaOf(w.envFile, w.harness)
+	q, ok, err := a.quotaOf(name, w.envFile, w.harness)
 	switch {
 	case err != nil:
 		row("quota", err.Error())
@@ -706,7 +715,7 @@ func (a *app) printFull(name string, w *watcher, p agent.Probe) {
 			}
 			row(k, line)
 		}
-		row("", "from "+q.Source)
+		row("", "from "+quotaFrom(q))
 	}
 	readings := agent.Evaluate(w.thresholds, p, q, forwardActive(name))
 	if len(readings) == 0 {
@@ -766,7 +775,7 @@ func (a *app) agentUsageCmd() *cobra.Command {
 				return err
 			}
 			c, cerr := a.consumptionOf(name, h)
-			q, ok, qerr := a.quotaOf(inst.Config[creds.InstanceKey], h)
+			q, ok, qerr := a.quotaOf(name, inst.Config[creds.InstanceKey], h)
 			if asJSON {
 				out := map[string]any{"consumption": nil, "quota": nil}
 				if cerr == nil {
@@ -799,7 +808,7 @@ func (a *app) agentUsageCmd() *cobra.Command {
 						fmt.Printf("             %s\n", line)
 					}
 				}
-				fmt.Printf("             from %s\n", q.Source)
+				fmt.Printf("             from %s\n", quotaFrom(q))
 			}
 			return nil
 		},
@@ -987,6 +996,7 @@ func (a *app) agentStopCmd() *cobra.Command {
 				return err
 			}
 			note("stopped %s; `rig agent start %s` resumes the same session", agent.Unit, name)
+			stopWatchUnit(name)
 			return nil
 		},
 	}

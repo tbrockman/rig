@@ -71,6 +71,10 @@ type Rule struct {
 	Placeholder string
 	Value       string
 	Endpoints   []manifest.Endpoint
+	// Report is the prefixes of response header names the plugin writes to
+	// the proxy's log, for a response to a request that carried Value: what
+	// the provider answers about this credential (ReportsIn reads them).
+	Report []string
 	// Var is the variable it came from: for reports, never for the proxy.
 	Var string
 }
@@ -203,10 +207,11 @@ func RulesJSON(rules []Rule) string {
 		Placeholder string     `json:"placeholder"`
 		Value       string     `json:"value"`
 		Endpoints   []endpoint `json:"endpoints"`
+		Report      []string   `json:"report,omitempty"`
 	}
 	plain := make([]rule, 0, len(rules))
 	for _, r := range rules {
-		pr := rule{Placeholder: r.Placeholder, Value: r.Value, Endpoints: []endpoint{}}
+		pr := rule{Placeholder: r.Placeholder, Value: r.Value, Endpoints: []endpoint{}, Report: r.Report}
 		for _, e := range r.Endpoints {
 			pr.Endpoints = append(pr.Endpoints, endpoint{Host: e.Host, Methods: e.Methods, Path: e.Path})
 		}

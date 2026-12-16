@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/tbrockman/rig/internal/agent"
@@ -53,6 +55,74 @@ func (Harness) QuotaRequests(vars map[string]string) ([]agent.QuotaRequest, erro
 		}
 	}
 	return reqs, nil
+}
+
+var _ agent.ReportedQuota = Harness{}
+
+// The headers a subscription's windows come in, on every response of the
+// API to an OAuth login: anthropic-ratelimit-unified-<window>-utilization,
+// a fraction, and -<window>-reset, Unix seconds, with <window> as 5h, 7d
+// and the like. What `claude` itself reads to write the rate_limit_event
+// QuotaFromLog parses. Others under the prefix (status, overage-*, grace-*)
+// are not windows and are left alone.
+const (
+	quotaHost   = "api.anthropic.com"
+	quotaPrefix = "anthropic-ratelimit-unified-"
+)
+
+// QuotaReport names the response headers that carry the windows.
+func (Harness) QuotaReport() (host, prefix string) { return quotaHost, quotaPrefix }
+
+// QuotaFromHeaders is the windows in one response's headers.
+func (Harness) QuotaFromHeaders(headers map[string]string, now time.Time) (*agent.Quota, bool) {
+	q := &agent.Quota{Fetched: now}
+	for name, value := range headers {
+		short, ok := strings.CutPrefix(strings.ToLower(name), quotaPrefix)
+		if !ok {
+			continue
+		}
+		short, ok = strings.CutSuffix(short, "-utilization")
+		if !ok {
+			continue
+		}
+		window, ok := windowName(short)
+		if !ok {
+			continue
+		}
+		used, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		if err != nil || used < 0 {
+			continue
+		}
+		w := agent.Window{Name: window, Utilization: used}
+		if secs, err := strconv.ParseInt(strings.TrimSpace(headers[quotaPrefix+short+"-reset"]), 10, 64); err == nil && secs > 0 {
+			w.ResetsAt = time.Unix(secs, 0)
+			if !w.ResetsAt.After(now) {
+				continue
+			}
+		}
+		q.Windows = append(q.Windows, w)
+	}
+	return q, len(q.Windows) > 0
+}
+
+// windowName turns a header's window (5h, 7d, 7d_opus) into the name the
+// usage endpoint and the manifest use (five_hour, seven_day,
+// seven_day_opus); ok is false for what is not a window.
+func windowName(short string) (string, bool) {
+	base, rest, _ := strings.Cut(short, "_")
+	var name string
+	switch base {
+	case "5h":
+		name = "five_hour"
+	case "7d":
+		name = "seven_day"
+	default:
+		return "", false
+	}
+	if rest != "" {
+		name += "_" + rest
+	}
+	return name, true
 }
 
 // hostLoginFile is where `claude` keeps the login on this host.
@@ -120,4 +190,59 @@ func parseQuota(body []byte, now time.Time) (*agent.Quota, error) {
 		return nil, fmt.Errorf("the usage endpoint's answer names no window: %s", agent.Clean(string(body), 200))
 	}
 	return q, nil
+}
+
+var _ agent.LoggedQuota = Harness{}
+
+// quotaEvent is the line `claude` writes to its event stream when a
+// response's rate-limit headers changed what it knows of the windows.
+const quotaEvent = `{"type":"rate_limit_event"`
+
+// LastQuotaCmd prints the newest rate-limit event in the log, read from the
+// end: the events are a few an hour in a log that runs to gigabytes.
+func (Harness) LastQuotaCmd() string {
+	return fmt.Sprintf(`test -s %[1]s && tac %[1]s | grep -a -m1 -F '%[2]s'; true`, agent.EventsPath, quotaEvent)
+}
+
+// QuotaFromLog reads that event: a window per entry of unifiedWindows, or,
+// from a `claude` that names only the one that binds, that one. The event
+// carries no time of its own, so the quota is as of the agent's last
+// response that changed a window.
+func (Harness) QuotaFromLog(out string, now time.Time) (*agent.Quota, bool) {
+	line := strings.TrimSpace(out)
+	if i := strings.LastIndexByte(line, '\n'); i >= 0 {
+		line = line[i+1:]
+	}
+	type window struct {
+		Utilization *float64 `json:"utilization"`
+		ResetsAt    int64    `json:"resetsAt"`
+	}
+	var ev struct {
+		Info struct {
+			window
+			Type    string            `json:"rateLimitType"`
+			Windows map[string]window `json:"unifiedWindows"`
+		} `json:"rate_limit_info"`
+	}
+	if !strings.HasPrefix(line, quotaEvent) || json.Unmarshal([]byte(line), &ev) != nil {
+		return nil, false
+	}
+	ws := ev.Info.Windows
+	if len(ws) == 0 && ev.Info.Type != "" {
+		ws = map[string]window{ev.Info.Type: ev.Info.window}
+	}
+	q := &agent.Quota{Fetched: now}
+	for name, w := range ws {
+		if w.Utilization == nil {
+			continue
+		}
+		win := agent.Window{Name: name, Utilization: *w.Utilization}
+		if w.ResetsAt > 0 {
+			if win.ResetsAt = time.Unix(w.ResetsAt, 0); !win.ResetsAt.After(now) {
+				continue
+			}
+		}
+		q.Windows = append(q.Windows, win)
+	}
+	return q, len(q.Windows) > 0
 }

@@ -96,17 +96,34 @@ budget, checked by the runner before a launch; hours and tokens are the
 watchdog's, checked before a launch and during a run, tokens summed from
 the harness's own event log by the harness's parser, which the guest build
 of rig carries for that. A subscription window needs the credential, so
-it is `rig agent watch`'s on the host, and the only budget that is. The
+it is `rig agent watch`'s on the host, and the only budget that is. That
+once meant a limit in rig.yaml held only if someone remembered to start a
+watch, which one mission's operator did by hand with `systemd-run` and the
+next would not have known to. So `rig agent start` leaves one when the
+manifest has a usage budget or a watch block: `rig-watch-<vm>`, a
+transient user unit like the forwards' holder, ended by `rig agent stop`,
+`rig done` or the VM stopping, and reported missing by `rig agent status`
+and `rig doctor`. While it runs, a watch someone types only reports, so a
+crossing sends one message and stops the agent once. The
 watch reads the recorded manifest on every poll, so `rig apply -f` moves
 that budget and the thresholds under a running agent (`reconfigured`);
 the guest's budgets are fixed at `rig agent start`.
 
-The proxy could have been the one place for all of it: it sees every
-response from the provider, so token counts and rate-limit headers could
-be read there, for every harness at once. Not done: only a proxied VM has
-a proxy, the plugin would have to parse streamed response bodies rather
-than rewrite headers, and the event log is in every harness already. If a
-second harness logs no usage, the proxy is where to look next.
+**The proxy's reports.** The proxy sees every response the provider gives
+the agent's credential, and for a quota that is now where rig looks first.
+A rule may name response-header prefixes (`Rule.Report`, set from the
+harness's `ReportedQuota`); the plugin writes the matching headers of a
+response to the proxy's log, only when its request carried the real value,
+and `quotaOf` reads the newest. It is the one source that is this host's
+own observation: the guest cannot write the log, holds no real value, and
+cannot use the credential except through the proxy. It needs no credential
+on the host and is as fresh as the agent's last request. The order is: a
+report under ten minutes old; the provider, asked with a credential on
+this host; an older report; the agent's own event log, which is the
+guest's word. Only headers are read, so the plugin still parses no body,
+and token counts stay with the event log: counting them at the proxy would
+mean parsing streamed bodies, and is not done. A VM whose credential is
+not proxied has no report and falls through to the rest.
 
 **Mechanical signals, no facts schema.** The thresholds are on facts rig
 observes without the harness's help: the workdir's branch tip (`git` in

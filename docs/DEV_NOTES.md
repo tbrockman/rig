@@ -216,7 +216,17 @@ look like something else. Decisions and their history are in DESIGN.md.
   (`~/.claude/.credentials.json`, or a CLAUDE_CREDENTIALS_B64 snapshot of
   it) reads the quota. `rig agent usage` falls back to this host's own
   login and says so: it is the operator's account, not necessarily the
-  agent's.
+  agent's. That login's access token lasts hours and is refreshed only
+  while a `claude` runs on the host: with nobody logged in the endpoint
+  answers 401 "OAuth access token has expired" (seen for three and a half
+  hours on 2026-12-02, under a usage budget nothing was then judging). So
+  the last source is the agent's own log: `claude` writes
+  `{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":…,
+  "unifiedWindows":{"seven_day":{"utilization":0.09,"resetsAt":<unix>}}}}`
+  when a response's rate-limit headers change a window (`utilization` a
+  fraction here, not percent; a few events an hour, no timestamp of their
+  own; the values matched the endpoint's to the percent). It is the guest's
+  word, like the token count.
 - Without a statement of where operator messages come from, the model
   discounts hook-delivered text ("can't verify it's from an operator"). With
   an `--append-system-prompt` line saying rig delivers them this way, it acts
@@ -279,3 +289,42 @@ From running a DAW with a passed-through USB audio interface.
   systemd's `CPUAffinity` keeping everything else off it) took loss from over
   a thousand events per two minutes to a handful. xrun counters don't see this
   kind of loss; a loopback sample counter does.
+
+## The proxy's reports, and a run that ended itself (2 December 2026)
+
+- Anthropic's API answers an OAuth login with its windows in headers on
+  every response: `anthropic-ratelimit-unified-7d-utilization` (a fraction,
+  `0.16`), `-7d-reset` (Unix seconds), `-5h-…` when that window is the one
+  in play, plus `-status`, `-representative-claim`, `-overage-*`. The
+  plugin (0.3.0) logs those for a response to a request that carried the
+  real value; rig reads the newest from the instance's
+  `witmproxy.<date>.log`. First live reading agreed with the usage
+  endpoint (16%).
+- A response event's `request` context is the request as it left, after
+  the plugin's own rewrite: the real value is in its headers. That is how
+  the plugin tells its credential's answers from a guest's request to the
+  same host with a key of its own, which is reported as nothing.
+- witmproxy 0.0.8 grants a plugin the capabilities it asks for at upload
+  when no icanhaz daemon is configured, so adding `handle-event(response)`
+  and `logger` needed no consent step. A plugin's log message comes out as
+  `<time>  INFO <spans>: plugins::guest: <message>`, control characters
+  escaped; other lines of the same log quote guest-chosen text (an
+  authority, a URL in an error), so `ParseReport` anchors the whole line.
+- Handing a response back untouched does not hold its body: a 5 MB download
+  throttled to 24 s and a nine-second drip both streamed through with the
+  first byte in under 0.1 s, past `timeout_ms = 10000`.
+- `witm run` without `--user --instance <name>` wants `/var/lib/witmproxy`.
+  With them it is a scratch proxy in the foreground, state under
+  `~/.local/state/witmproxy/instances/<name>`, no unit: enough to try a
+  plugin build without touching a guest's proxy. Remove the directory
+  after, or `rig` lists it as a proxy without a VM.
+- `rig creds <vm> <file>` installs the embedded plugin and the rules into a
+  running guest's proxy with no restart of anything: the way to roll a new
+  plugin out under a working agent.
+- Claude Code in print mode stops every background task ten minutes after
+  the lead's last turn and exits 0. One run lost seven helpers and sat
+  stopped for half an hour that way; nothing was watching for a clean exit
+  without `rig done`. The runner now sets
+  `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`. The watcher logs the unit going
+  inactive, but no event of its own names "exited without done".
+

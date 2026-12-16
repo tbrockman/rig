@@ -630,6 +630,7 @@ func (a *app) stopForce(name string, timeout time.Duration, keep, force bool) er
 	}
 	stopInput(name)
 	stopForwards(name)
+	stopWatchUnit(name)
 	// Its credentials leave the proxy with it; the next start puts them back.
 	if inst, _, err := a.c.Instance(name); err == nil {
 		a.proxyRevoke(inst)
@@ -1182,6 +1183,15 @@ func (a *app) doctorCmd() *cobra.Command {
 					check("forwards", true, fmt.Sprintf("%v on 127.0.0.1 over vsock (%s)", fwd, forwardUnit(name)))
 				default:
 					check("forwards", false, fmt.Sprintf("%s is not running; the ports are not held:  rig forward %s --background", forwardUnit(name), name))
+				}
+			}
+
+			// The limits only this host acts on (watchunit.go): said when
+			// the agent runs and nothing here is watching it.
+			if spec, err := recordedAgent(inst); err == nil && wantsWatch(spec) && inst.Running() {
+				active := a.agentActive(name)
+				if text, ok := watchRow(name, spec, active); active || watchActive(name) {
+					check("agent watch", ok, text)
 				}
 			}
 

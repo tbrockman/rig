@@ -25,6 +25,7 @@ import (
 	"github.com/tbrockman/rig/internal/creds"
 	"github.com/tbrockman/rig/internal/incus"
 	"github.com/tbrockman/rig/internal/manifest"
+	"github.com/tbrockman/rig/internal/proxy"
 )
 
 // The operator's half of the channel to a running agent: what it sends is
@@ -405,6 +406,7 @@ func diffStat(diff string) (added, removed int) {
 func (a *app) agentWatchCmd() *cobra.Command {
 	var interval time.Duration
 	var run string
+	var background, follow bool
 	cmd := &cobra.Command{
 		Use:   "watch <vm>",
 		Short: "One line per change in the agent's state, for a person or a notifier",
@@ -439,6 +441,14 @@ func (a *app) agentWatchCmd() *cobra.Command {
 			"needs the credential: crossing it stops the agent as rig agent stop would.\n" +
 			"The watch reads the recorded manifest on every poll, so rig apply -f changes\n" +
 			"that budget and the thresholds without restarting the watch or the agent.\n\n" +
+			"Those two, stopping for the usage budget and sending a threshold's message,\n" +
+			"must not depend on someone having typed this. When the manifest declares\n" +
+			"either, rig agent start leaves a watch as a transient user unit,\n" +
+			"rig-watch-<vm>, which ends with the agent (rig agent stop, rig done) or the\n" +
+			"VM; journalctl --user -u rig-watch-<vm> reads its events. While that unit\n" +
+			"runs, a watch typed here only reports, so nothing is sent or stopped twice;\n" +
+			"with no unit, this one acts. --background leaves the unit now, for an agent\n" +
+			"started by an older rig or whose watcher died.\n\n" +
 			"--exec runs a command for each event, through sh -c, with the line in\n" +
 			"RIG_EVENT, the event name in RIG_EVENT_TYPE and the VM in RIG_VM; for\n" +
 			"example, a desktop notification:\n" +
@@ -451,6 +461,17 @@ func (a *app) agentWatchCmd() *cobra.Command {
 			}
 			if interval < time.Second {
 				return fmt.Errorf("--interval %s: once a second is the most often", interval)
+			}
+			if background {
+				if run != "" || follow {
+					return errors.New("--background leaves the unit rig agent start leaves, which takes no --exec; run a second watch for that")
+				}
+				if err := startWatchUnit(name); err != nil {
+					return err
+				}
+				note("%s watched in the background (%s). Its events: journalctl --user -u %s", name, watchUnit(name), watchUnit(name))
+				note("  it ends with the agent or the VM. Sooner: systemctl --user stop %s", watchUnit(name))
+				return nil
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -471,6 +492,13 @@ func (a *app) agentWatchCmd() *cobra.Command {
 			for {
 				inst, _, err := a.c.Instance(name)
 				raw := ""
+				if follow && err == nil && !inst.Running() {
+					note("%s stopped; its watch ends with it", name)
+					return nil
+				}
+				// The unit acts; a watch beside it only reports, so a
+				// crossing sends one message and a budget stops once.
+				acts := follow || !watchActive(name)
 				if err == nil {
 					// What rig apply -f recorded since the last poll takes
 					// effect here. A record that will not parse is said
@@ -497,8 +525,14 @@ func (a *app) agentWatchCmd() *cobra.Command {
 						down = false
 					}
 					cur := agent.ParseProbe(raw)
+					finished := false
 					for _, e := range agent.Changes(prev, cur, inst.Config) {
 						emit(e)
+						finished = finished || e.Type == agent.EvDone
+					}
+					if follow && finished {
+						note("%s's agent is done; its watch ends with it", name)
+						return nil
 					}
 					prev = &cur
 					// The thresholds, and the one budget this host judges.
@@ -506,12 +540,15 @@ func (a *app) agentWatchCmd() *cobra.Command {
 					now := agent.Evaluate(w.thresholds, cur, quota, forwardActive(name))
 					for _, e := range agent.ThresholdEvents(readings, now) {
 						emit(e)
+						if !acts {
+							continue
+						}
 						if id, ok := w.react(e); ok {
 							emit(agent.NewEvent(agent.EvSent, "threshold", e.Type, "id", id))
 						}
 					}
 					readings = now
-					if reason, over := w.usageBudgetOver(quota); over && cur.Active == "active" && cur.Budget == "" {
+					if reason, over := w.usageBudgetOver(quota); acts && over && cur.Active == "active" && cur.Budget == "" {
 						if err := a.stopForBudget(name, reason); err != nil {
 							emit(agent.NewEvent(agent.EvUnreachable, "error", "stopping for the usage budget: "+err.Error()))
 						}
@@ -527,6 +564,10 @@ func (a *app) agentWatchCmd() *cobra.Command {
 	}
 	cmd.Flags().DurationVar(&interval, "interval", 5*time.Second, "how often to read the guest")
 	cmd.Flags().StringVar(&run, "exec", "", "a command to run for each event, with it in RIG_EVENT")
+	cmd.Flags().BoolVar(&background, "background", false,
+		"leave the watch as the transient user unit rig-watch-<vm>, as rig agent start does; it ends with the agent or the VM")
+	cmd.Flags().BoolVar(&follow, "follow", false, "act on crossings, and exit when the agent is done or the VM stops (what the background unit runs)")
+	_ = cmd.Flags().MarkHidden("follow")
 	return cmd
 }
 
@@ -654,7 +695,7 @@ func (w *watcher) quota(inst *incus.Instance, emit func(agent.Event)) *agent.Quo
 		return w.cached
 	}
 	w.lastQuota = time.Now()
-	q, ok, err := w.a.quotaOf(inst.Config[creds.InstanceKey], w.harness)
+	q, ok, err := w.a.quotaOf(w.name, inst.Config[creds.InstanceKey], w.harness)
 	switch {
 	case err != nil && err.Error() != w.quotaErr:
 		w.quotaErr = err.Error()
@@ -662,6 +703,11 @@ func (w *watcher) quota(inst *incus.Instance, emit func(agent.Event)) *agent.Quo
 	case err == nil:
 		w.quotaErr = ""
 		if ok {
+			// Which source answered is said when it changes: a budget judged
+			// from the agent's log instead of the provider is worth knowing.
+			if w.cached == nil || w.cached.Source != q.Source {
+				fmt.Fprintf(os.Stderr, "rig: %s's usage windows are read from %s\n", w.name, q.Source)
+			}
 			w.cached = q
 		}
 	}
@@ -705,10 +751,100 @@ func (w *watcher) usageBudgetOver(q *agent.Quota) (string, bool) {
 	return fmt.Sprintf("usage: %s window at %.0f%% of %.0f%%", u.Window, win.Utilization*100, u.Max*100), true
 }
 
-// quotaOf reads the credential file's variables, has the harness name the
-// request, and makes it: the credential goes to the provider and nowhere
-// else, and is never printed.
-func (a *app) quotaOf(envFile string, h agent.Harness) (*agent.Quota, bool, error) {
+// quotaOf is the windows of the credential name's agent runs on, from the
+// best source there is. First the proxy's report (quotaReported), while it
+// is fresh: this host's own sight of the provider's answer to the agent's
+// last request. Then the provider, asked with a credential on this host
+// (quotaAsked). Then an older report, and last the agent's own event log
+// (quotaLogged), which is the guest's word. The later ones keep a usage
+// budget judged when asking cannot be done: a setup-token lacks the scope,
+// and a host login expires when nobody is logged in to refresh it. The
+// provider's refusal is the error only when nothing else has an answer.
+func (a *app) quotaOf(name, envFile string, h agent.Harness) (*agent.Quota, bool, error) {
+	// The proxy's report first, while it is fresh: the provider's own
+	// answer to the agent's last request, seen on this host.
+	reported, at, hasReport := a.quotaReported(name, h)
+	if hasReport && time.Since(at) <= quotaReportFresh {
+		return reported, true, nil
+	}
+	q, ok, err := a.quotaAsked(envFile, h)
+	if err == nil && ok {
+		return q, true, nil
+	}
+	// Nobody could ask: an old report still beats the agent's own log.
+	if hasReport {
+		if err != nil {
+			reported.Source += "; no credential on this host could ask the provider: " + agent.Clean(err.Error(), 160)
+		}
+		return reported, true, nil
+	}
+	if lq, logged := a.quotaLogged(name, h); logged {
+		lq.Source = "the agent's own event log in " + name + ", as of its last response that changed a window"
+		if err != nil {
+			lq.Source += "; no credential on this host could ask the provider: " + agent.Clean(err.Error(), 160)
+		}
+		return lq, true, nil
+	}
+	return q, ok, err
+}
+
+// quotaReportFresh is how old a proxy's report may be and still be taken
+// before asking the provider: a working agent's is seconds old, and an
+// idle one's says nothing of what else used the account since.
+const quotaReportFresh = 10 * time.Minute
+
+// quotaReported reads the windows from the newest response the VM's proxy
+// reported (internal/proxy, report.go), when the harness's provider sends
+// them in headers and the credential is proxied. at is when the proxy saw
+// that response.
+func (a *app) quotaReported(name string, h agent.Harness) (*agent.Quota, time.Time, bool) {
+	rh, ok := h.(agent.ReportedQuota)
+	if !ok || name == "" {
+		return nil, time.Time{}, false
+	}
+	pi := proxy.InstanceFor(name, "")
+	if !pi.Installed() {
+		return nil, time.Time{}, false
+	}
+	host, _ := rh.QuotaReport()
+	now := time.Now()
+	windows := func(r proxy.Report) bool {
+		_, ok := rh.QuotaFromHeaders(r.Headers, now)
+		return ok
+	}
+	r, ok := pi.LastReport(host, windows)
+	if !ok {
+		return nil, time.Time{}, false
+	}
+	q, ok := rh.QuotaFromHeaders(r.Headers, now)
+	if !ok {
+		return nil, time.Time{}, false
+	}
+	q.Fetched = r.At
+	// No age in the source: the watcher says so when the source changes,
+	// and this one would change at every poll. Fetched carries it.
+	q.Source = fmt.Sprintf("%s's proxy on this host, which saw %s answer the agent's own credential", name, host)
+	return q, r.At, true
+}
+
+// quotaLogged reads the newest quota the harness logged in the guest, when
+// the harness logs one and the guest answers.
+func (a *app) quotaLogged(name string, h agent.Harness) (*agent.Quota, bool) {
+	lh, ok := h.(agent.LoggedQuota)
+	if !ok || name == "" {
+		return nil, false
+	}
+	out, err := a.exec(name, lh.LastQuotaCmd())
+	if err != nil {
+		return nil, false
+	}
+	return lh.QuotaFromLog(out, time.Now())
+}
+
+// quotaAsked reads the credential file's variables, has the harness name
+// the request, and makes it: the credential goes to the provider and
+// nowhere else, and is never printed.
+func (a *app) quotaAsked(envFile string, h agent.Harness) (*agent.Quota, bool, error) {
 	if envFile == "" {
 		return nil, false, nil
 	}
@@ -789,4 +925,13 @@ func runForEvent(ctx context.Context, command, vm string, e agent.Event, line st
 	if err := c.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "rig: --exec for %s: %v\n", e.Type, err)
 	}
+}
+
+// quotaFrom is a quota's source for a report, with its age when it is not
+// of this minute: a proxy's report is as old as the agent's last request.
+func quotaFrom(q *agent.Quota) string {
+	if age := time.Since(q.Fetched); !q.Fetched.IsZero() && age > time.Minute {
+		return q.Source + " (" + agent.Age(int64(age.Seconds())) + " ago)"
+	}
+	return q.Source
 }

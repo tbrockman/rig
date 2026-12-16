@@ -117,7 +117,10 @@ or copied; and the budgets and thresholds from the manifest, in the
 Run `rig agent watch <vm>` as a background task through your harness's
 facility for one: it blocks and prints one line per event, including
 `budget`, `watchdog`, `idle`, `long-unit`, `stale-status`, `usage`,
-`forward-down`, `ask-opened` and `done`, and you react to those. Between
+`forward-down`, `ask-opened` and `done`, and you react to those. Yours
+only reports: the unit `rig agent start` left (`rig-watch-<vm>`) is the one
+that stops the agent at its usage budget and sends a threshold's message,
+and `rig agent status` says when it is not running. Between
 events, `rig agent status <vm> --full` every twenty minutes or so is
 enough; `rig agent usage <vm>` says what has been consumed. Do not poll
 faster: each read is an exec in the guest.

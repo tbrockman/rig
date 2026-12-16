@@ -72,7 +72,7 @@
             },
             "watch": {
               "$ref": "#/$defs/Watch",
-              "description": "Soft thresholds. Each crossing and clearing is a `rig agent watch` event and a line in `rig agent status --full`; on: may add a message. Nothing here stops the agent."
+              "description": "Soft thresholds. Each crossing and clearing is a `rig agent watch` event and a line in `rig agent status --full`; on: may add a message. Nothing here stops the agent. `rig agent start` leaves the watcher that sends them (rig-watch-\u003cvm\u003e)."
             }
           },
           "additionalProperties": false,
@@ -96,7 +96,7 @@
         },
         "usage": {
           "$ref": "#/$defs/Usage",
-          "description": "A subscription window's utilization, where the credential has one (an OAuth login; an API key has none); read from the provider on the host."
+          "description": "A subscription window's utilization, where the credential has one (an OAuth login; an API key has none); read from the provider on the host, by a watcher `rig agent start` leaves there (rig-watch-\u003cvm\u003e)."
         },
         "restarts": {
           "type": "integer",

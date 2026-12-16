@@ -42,6 +42,11 @@ pub struct Rule {
     pub value: String,
     /// Where the real value may go.
     pub endpoints: Vec<Endpoint>,
+    /// Prefixes of response header names to report to the proxy's log, for
+    /// a response to a request that carried the real value. Lower-cased on
+    /// parse. Empty is nothing reported.
+    #[serde(default)]
+    pub report: Vec<String>,
 }
 
 /// The configured rules, checked once at `create`.
@@ -75,6 +80,20 @@ impl Rules {
                     "rule for {:?} names no endpoints",
                     rule.placeholder
                 ));
+            }
+            for prefix in rule.report.iter_mut() {
+                *prefix = prefix.trim().to_ascii_lowercase();
+                // A header name's characters, and enough of them that a
+                // prefix cannot mean every header a provider sends.
+                if prefix.len() < 4
+                    || !prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err(format!(
+                        "report {prefix:?} is not a header name prefix (4 characters at least)"
+                    ));
+                }
             }
             for ep in rule.endpoints.iter_mut() {
                 ep.host = ep.host.trim().to_ascii_lowercase();
@@ -147,6 +166,73 @@ impl Rules {
         }
         changed.then_some(out)
     }
+
+    /// Whether a response to this request reports anything at all: the
+    /// cheap question, asked before the request's headers are looked at.
+    pub fn reports(&self, host: &str, method: &str, path: &str) -> bool {
+        self.applicable(host, method, path)
+            .any(|r| !r.report.is_empty())
+    }
+
+    /// The response headers to report for a request: those whose name starts
+    /// with a prefix of a rule that covers the request and whose real value
+    /// the request carried (`carried` is asked about each such rule's
+    /// value). That last condition is what makes a report the proxy's word
+    /// and not the client's: a client holds only the stand-in, so a request
+    /// with the real value in it is one this proxy put it into, and its
+    /// response is the provider's answer about that credential. A request
+    /// to the same endpoint with a credential of the client's own reports
+    /// nothing.
+    ///
+    /// Names come back lower-cased, in order, each once with its first
+    /// value; nothing is returned when no header matched.
+    pub fn report<'h>(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        carried: impl Fn(&str) -> bool,
+        headers: impl IntoIterator<Item = (&'h str, &'h str)>,
+    ) -> Vec<(String, String)> {
+        let prefixes: Vec<&str> = self
+            .applicable(host, method, path)
+            .filter(|r| !r.report.is_empty() && carried(&r.value))
+            .flat_map(|r| r.report.iter().map(String::as_str))
+            .collect();
+        let mut out: Vec<(String, String)> = Vec::new();
+        if prefixes.is_empty() {
+            return out;
+        }
+        for (name, value) in headers {
+            let name = name.to_ascii_lowercase();
+            if prefixes.iter().any(|p| name.starts_with(p)) && !out.iter().any(|(n, _)| *n == name)
+            {
+                out.push((name, value.to_string()));
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+/// What a report is logged as: [`REPORT_MARK`], a space, and one JSON
+/// object. The log line's own timestamp is when; the host is whose answer.
+pub const REPORT_MARK: &str = "rig-report";
+
+/// The log message for a report. Values are the provider's, bounded so one
+/// header cannot fill the proxy's per-event log budget.
+pub fn report_line(host: &str, status: u16, headers: &[(String, String)]) -> String {
+    let headers: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .map(|(n, v)| {
+            let v: String = v.chars().take(256).collect();
+            (n.clone(), serde_json::Value::String(v))
+        })
+        .collect();
+    format!(
+        "{REPORT_MARK} {}",
+        serde_json::json!({"host": host, "status": status, "headers": headers})
+    )
 }
 
 impl Endpoint {
@@ -336,5 +422,74 @@ mod tests {
             r.rewrite("b.com", "GET", "/", &both).as_deref(),
             Some(&*format!("{PH} B"))
         );
+    }
+
+    fn reporting() -> Rules {
+        rules(
+            r#"[{"placeholder":"rig-0123456789abcdef","value":"real-secret-value",
+                 "endpoints":[{"host":"api.example.com"}],"report":["X-Limit-"]},
+                {"placeholder":"rig-fedcba9876543210","value":"another-secret",
+                 "endpoints":[{"host":"other.example.com"}]}]"#,
+        )
+    }
+
+    #[test]
+    fn reports_only_what_answers_the_real_value() {
+        let r = reporting();
+        let headers = [
+            ("X-Limit-Used", "0.14"),
+            ("content-type", "text/event-stream"),
+            ("x-limit-reset", "1765296000"),
+            ("x-limit-used", "0.99"),
+        ];
+        assert!(r.reports("api.example.com", "POST", "/v1"));
+        assert!(!r.reports("other.example.com", "POST", "/v1"));
+        // The request carried the real value: the proxy put it there.
+        let got = r.report(
+            "api.example.com",
+            "POST",
+            "/v1",
+            |v| v == "real-secret-value",
+            headers,
+        );
+        assert_eq!(
+            got,
+            vec![
+                ("x-limit-reset".to_string(), "1765296000".to_string()),
+                ("x-limit-used".to_string(), "0.14".to_string()),
+            ]
+        );
+        // A credential of the client's own, to the same endpoint: nothing.
+        assert!(
+            r.report("api.example.com", "POST", "/v1", |_| false, headers)
+                .is_empty()
+        );
+        // Another host, or a rule that reports nothing.
+        assert!(
+            r.report("evil.example.com", "POST", "/v1", |_| true, headers)
+                .is_empty()
+        );
+        assert!(
+            r.report("other.example.com", "POST", "/v1", |_| true, headers)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_report_is_one_line_without_the_value() {
+        let line = report_line(
+            "api.example.com",
+            200,
+            &[("x-limit-used".to_string(), "0.14".to_string())],
+        );
+        assert_eq!(
+            line,
+            r#"rig-report {"headers":{"x-limit-used":"0.14"},"host":"api.example.com","status":200}"#
+        );
+        assert!(Rules::parse(
+            r#"[{"placeholder":"rig-0123456789abcdef","value":"v",
+                 "endpoints":[{"host":"a.example.com"}],"report":["x"]}]"#
+        )
+        .is_err());
     }
 }
