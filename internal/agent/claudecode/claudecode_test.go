@@ -612,28 +612,61 @@ const usageLog = `{"type":"system","subtype":"init","session_id":"abc"}
 `
 
 func TestUsageSumsResultsAndCountsALiveRunOnce(t *testing.T) {
-	c, ok := h.Usage(strings.NewReader(usageLog))
+	c, ok := h.Usage(strings.NewReader(usageLog), "")
 	if !ok {
 		t.Fatal("Claude Code logs usage")
 	}
-	// The result's four counts, plus the run still going after it (msg_3),
-	// and not the pre-result assistant events, which the result covers.
-	want := agent.Consumption{Input: 6 + 4, Output: 527 + 16, CacheRead: 56920 + 23424, CacheWrite: 12042 + 825,
+	// Every response once (msg_1 twice in the log, msg_2 a subagent's,
+	// msg_3 after the result), the result's cost, and a run still going.
+	want := agent.Consumption{Input: 2 + 2 + 4, Output: 8 + 17 + 16, CacheRead: 11382 + 0 + 23424, CacheWrite: 11313 + 14413 + 825,
 		CostUSD: 0.006, Runs: 1, Live: true}
 	if c != want {
 		t.Errorf("got  %+v\nwant %+v", c, want)
 	}
-	if c.Total() != 10+543+80344+12867 {
+	if c.Total() != 8+41+34806+26551 {
 		t.Errorf("Total = %d", c.Total())
 	}
 	// Without the result, the run's own events count, once per message id.
 	before, _, _ := strings.Cut(usageLog, `{"type":"result"`)
-	c, _ = h.Usage(strings.NewReader(before))
+	c, _ = h.Usage(strings.NewReader(before), "")
 	if c != (agent.Consumption{Input: 4, Output: 25, CacheRead: 11382, CacheWrite: 25726, Live: true}) {
 		t.Errorf("a killed run's events: %+v", c)
 	}
-	if c, _ := h.Usage(strings.NewReader("")); c != (agent.Consumption{}) {
+	if c, _ := h.Usage(strings.NewReader(""), ""); c != (agent.Consumption{}) {
 		t.Errorf("empty: %+v", c)
+	}
+}
+
+// What 2.1.337 writes: a result's keys come in another order, `type` after
+// its usage (and its usage leaves out the subagents), and every event names
+// its session. The log keeps every session
+// the box has run; a session's usage is its own events only.
+const twoSessions = `{"type":"system","subtype":"init","session_id":"old"}
+{"type":"assistant","message":{"id":"msg_a","usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":1000,"output_tokens":1}},"session_id":"old"}
+{"duration_api_ms":10,"stop_reason":"end_turn","session_id":"old","total_cost_usd":1.5,"usage":{"input_tokens":5,"cache_creation_input_tokens":50,"cache_read_input_tokens":5000,"output_tokens":500},"type":"result","subtype":"success"}
+{"type":"system","subtype":"init","session_id":"new"}
+{"type":"assistant","message":{"id":"msg_b","usage":{"input_tokens":2,"cache_creation_input_tokens":20,"cache_read_input_tokens":200,"output_tokens":2}},"session_id":"new"}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"{\\"type\\":\\"result\\",\\"usage\\":{\\"input_tokens\\":999}}"}]},"session_id":"new"}
+{"stop_reason":"end_turn","session_id":"new","total_cost_usd":0.25,"usage":{"input_tokens":3,"cache_creation_input_tokens":30,"cache_read_input_tokens":300,"output_tokens":30},"type":"result"}
+{"type":"assistant","message":{"id":"msg_c","usage":{"input_tokens":4,"cache_creation_input_tokens":0,"cache_read_input_tokens":400,"output_tokens":4}},"session_id":"new"}
+`
+
+func TestUsageReadsResultsInAnyKeyOrderAndCountsOneSession(t *testing.T) {
+	c, _ := h.Usage(strings.NewReader(twoSessions), "new")
+	// msg_b and msg_c, not the result's usage, nor the number a tool
+	// result quotes; the result's cost; msg_c is a run still going.
+	want := agent.Consumption{Input: 2 + 4, Output: 2 + 4, CacheRead: 200 + 400, CacheWrite: 20, CostUSD: 0.25, Runs: 1, Live: true}
+	if c != want {
+		t.Errorf("session new:\ngot  %+v\nwant %+v", c, want)
+	}
+	c, _ = h.Usage(strings.NewReader(twoSessions), "old")
+	if want := (agent.Consumption{Input: 1, Output: 1, CacheRead: 1000, CostUSD: 1.5, Runs: 1}); c != want {
+		t.Errorf("session old:\ngot  %+v\nwant %+v", c, want)
+	}
+	// No session named: the whole log, as before.
+	c, _ = h.Usage(strings.NewReader(twoSessions), "")
+	if c.Runs != 2 || c.Total() != 1002+224+408 || !c.Live {
+		t.Errorf("every session: %+v (total %d)", c, c.Total())
 	}
 }
 
@@ -732,7 +765,11 @@ func TestRunnerStopsOnABudget(t *testing.T) {
 	// Tokens, crossed during a run: the watchdog ends it and the runner
 	// stops rather than resumes.
 	os.Remove(filepath.Join(r.d, agent.BudgetName))
-	r.write("events.jsonl", []byte(strings.Repeat(`{"type":"result","usage":{"input_tokens":1000,"output_tokens":1000}}`+"\n", 30)))
+	var events strings.Builder
+	for i := range 30 {
+		fmt.Fprintf(&events, `{"type":"assistant","message":{"id":"msg_%d","usage":{"input_tokens":1000,"output_tokens":1000}}}`+"\n", i)
+	}
+	r.write("events.jsonl", []byte(events.String()))
 	r.script("claude", `printf '%s\0' "$@" > "$CLAUDE_ARGS_OUT"; sleep 30`)
 	r.extraEnv = []string{"RIG_AGENT_BUDGET_TOKENS=50000", "RIG_AGENT_WATCHDOG_INTERVAL=100ms", "RIG_AGENT_UNTIL_DONE=1"}
 	code, _ = r.run()

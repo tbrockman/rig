@@ -221,47 +221,59 @@ func (u usage) consumption() agent.Consumption {
 	return agent.Consumption{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite}
 }
 
-// Usage sums what the stream-json log says the session consumed. Each
-// `result` event carries its run's usage and cost, so those are summed as
-// they are. A run still going has no result yet; its `assistant` events
-// carry each API response's usage, repeated once per content block under
-// one message id, so those after the last result are summed once per id
-// and reported as live. A run that was killed left no result and its
-// assistant events are counted the same way, which is why the live sum is
-// not reset at a new system init. Reads line by line: a tool result is
-// routinely hundreds of kilobytes and the log can be hundreds of megabytes.
-func (Harness) Usage(events io.Reader) (agent.Consumption, bool) {
-	var total, live agent.Consumption
+// Usage sums what the stream-json log says the session consumed (every
+// session in the log when session is ""): each API response's usage, from
+// the `assistant` events, once per message id (an id repeats once per
+// content block), the lead's and its subagents' alike. A `result` event
+// adds its run's cost and counts the run; its own usage is not summed, since
+// it leaves the subagents out. Live is a run with responses since its last
+// result: one still going, or one killed before it wrote one. Reads line by
+// line: a tool result is routinely hundreds of kilobytes and the log can be
+// hundreds of megabytes.
+func (Harness) Usage(events io.Reader, session string) (agent.Consumption, bool) {
+	var total agent.Consumption
+	live := false
 	seen := map[string]bool{}
 	r := bufio.NewReaderSize(events, 1<<20)
 	for {
 		line, err := r.ReadBytes('\n')
-		if len(line) > 0 {
-			switch {
-			case bytes.HasPrefix(line, []byte(`{"type":"result"`)):
-				var ev struct {
-					Usage usage   `json:"usage"`
-					Cost  float64 `json:"total_cost_usd"`
-				}
-				if json.Unmarshal(line, &ev) == nil {
-					c := ev.Usage.consumption()
-					c.CostUSD, c.Runs = ev.Cost, 1
-					total = total.Add(c)
-					// The run's own events were counted toward it; the
-					// result is the authority for the whole run.
-					live = agent.Consumption{}
-					clear(seen)
-				}
-			case bytes.HasPrefix(line, []byte(`{"type":"assistant"`)):
-				var ev struct {
-					Message struct {
-						ID    string `json:"id"`
-						Usage usage  `json:"usage"`
-					} `json:"message"`
-				}
-				if json.Unmarshal(line, &ev) == nil && ev.Message.ID != "" && !seen[ev.Message.ID] {
-					seen[ev.Message.ID] = true
-					live = live.Add(ev.Message.Usage.consumption())
+		// Only the two kinds that carry usage are decoded, whatever the
+		// order of their keys (Claude Code writes a result's `type` after
+		// its usage). A quote inside a string is escaped, so these bytes
+		// appear only as a key of some object in the line; the decode
+		// below checks it is the event's own.
+		isResult := bytes.Contains(line, []byte(`"type":"result"`))
+		if len(line) > 0 && (isResult || bytes.Contains(line, []byte(`"type":"assistant"`))) {
+			var ev struct {
+				Type      string  `json:"type"`
+				SessionID string  `json:"session_id"`
+				Usage     usage   `json:"usage"`
+				Cost      float64 `json:"total_cost_usd"`
+				Message   struct {
+					ID    string `json:"id"`
+					Usage usage  `json:"usage"`
+				} `json:"message"`
+			}
+			// The log holds every session the box has run; a budget is
+			// the current session's. An event that names none is counted.
+			if json.Unmarshal(line, &ev) == nil && (session == "" || ev.SessionID == "" || ev.SessionID == session) {
+				switch ev.Type {
+				case "result":
+					// A result's usage leaves its subagents' calls out
+					// (2.1.337: a third of what its assistant events add
+					// up to), so it gives the run's cost and count only.
+					// A run since its last result is still going.
+					total.CostUSD += ev.Cost
+					total.Runs++
+					live = false
+				case "assistant":
+					// Each API response once, the lead's and every
+					// subagent's: an id repeats once per content block.
+					if ev.Message.ID != "" && !seen[ev.Message.ID] {
+						seen[ev.Message.ID] = true
+						total = total.Add(ev.Message.Usage.consumption())
+						live = true
+					}
 				}
 			}
 		}
@@ -269,10 +281,7 @@ func (Harness) Usage(events io.Reader) (agent.Consumption, bool) {
 			break
 		}
 	}
-	if live.Total() > 0 {
-		live.Live = true
-		total = total.Add(live)
-	}
+	total.Live = live
 	return total, true
 }
 

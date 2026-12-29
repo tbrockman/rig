@@ -85,8 +85,8 @@ func NewWatchdog(b Box, h agent.Harness, l Limits) *Watchdog {
 // ErrNoEvents is a usage read with no event log yet.
 var ErrNoEvents = errors.New("no event log yet")
 
-// Usage is what the harness says the session has consumed, from the event
-// log on disk.
+// Usage is what the harness says the session (b.Session; every session in
+// the log when that is empty) has consumed, from the event log on disk.
 func (b Box) Usage(h agent.Harness) (agent.Consumption, error) {
 	f, err := os.Open(b.path("events.jsonl"))
 	if err != nil {
@@ -96,7 +96,7 @@ func (b Box) Usage(h agent.Harness) (agent.Consumption, error) {
 		return agent.Consumption{}, err
 	}
 	defer f.Close()
-	c, ok := h.Usage(f)
+	c, ok := h.Usage(f, b.Session)
 	if !ok {
 		return c, fmt.Errorf("the %s harness logs no usage", h.Name())
 	}

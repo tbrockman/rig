@@ -130,7 +130,7 @@ type Harness interface {
 	TailSpeechCmd(limitBytes int) string                          // guest command: a bounded tail of the agent's own speech
 	TailResultsCmd(limitBytes int) string                         // guest command: a bounded tail of the run's result events
 	Delivery() []DeliveryPath                                     // how an operator's item reaches the agent, soonest first
-	Usage(events io.Reader) (Consumption, bool)                   // tokens consumed, summed from the event log; false for a harness that logs none
+	Usage(events io.Reader, session string) (Consumption, bool)   // tokens the session consumed (all sessions when ""), summed from the event log; false for a harness that logs none
 	QuotaRequests(vars map[string]string) ([]QuotaRequest, error) // how to ask the provider for the credential's windows, best source first; none when the credential has no window (an API key)
 	// Overseer is the host-side half: how to launch this harness on the
 	// host as an overseer, with the system prompt, the mission, the model

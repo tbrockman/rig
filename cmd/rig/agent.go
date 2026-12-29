@@ -633,7 +633,7 @@ func (a *app) agentStatusCmd() *cobra.Command {
 			}
 
 			if full {
-				a.printFull(name, w, p)
+				a.printFull(name, w, p, inst.Config[agent.SessionKey])
 			}
 
 			if s := get(agent.Dir + "/STATUS.md"); s != "" {
@@ -651,7 +651,7 @@ func (a *app) agentStatusCmd() *cobra.Command {
 
 // printFull is status --full's second half: the run's facts, usage of both
 // kinds, and the thresholds with their state.
-func (a *app) printFull(name string, w *watcher, p agent.Probe) {
+func (a *app) printFull(name string, w *watcher, p agent.Probe, session string) {
 	row := func(k, v string) {
 		if v == "" {
 			v = "—"
@@ -694,7 +694,7 @@ func (a *app) printFull(name string, w *watcher, p agent.Probe) {
 	if p.MemAvailKB > 0 || p.MemUsedKB > 0 {
 		row("memory", fmt.Sprintf("%s used, %s available", gib(p.MemUsedKB), gib(p.MemAvailKB)))
 	}
-	c, err := a.consumptionOf(name, w.harness)
+	c, err := a.consumptionOf(name, w.harness, session)
 	switch {
 	case err != nil:
 		row("consumption", err.Error())
@@ -732,8 +732,10 @@ func gib(kb int64) string { return fmt.Sprintf("%.1fG", float64(kb)/(1<<20)) }
 
 // consumptionOf asks the guest rig to sum the event log; the log itself
 // never crosses the wire.
-func (a *app) consumptionOf(name string, h agent.Harness) (agent.Consumption, error) {
-	out, err := a.exec(name, fmt.Sprintf("RIG_AGENT_HARNESS=%s RIG_AGENT_DIR=%s %s hook usage", h.Name(), agent.Dir, agent.GuestBinPath))
+func (a *app) consumptionOf(name string, h agent.Harness, session string) (agent.Consumption, error) {
+	// The session rig recorded: the log keeps every session the guest has
+	// run, and what a budget counts is this one.
+	out, err := a.exec(name, fmt.Sprintf("RIG_AGENT_HARNESS=%s RIG_AGENT_DIR=%s RIG_AGENT_SESSION=%s %s hook usage", h.Name(), agent.Dir, shellQuote([]string{session}), agent.GuestBinPath))
 	var exit *incus.ExitError
 	switch {
 	case errors.As(err, &exit) && exit.Code == 2:
@@ -774,7 +776,7 @@ func (a *app) agentUsageCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, cerr := a.consumptionOf(name, h)
+			c, cerr := a.consumptionOf(name, h, inst.Config[agent.SessionKey])
 			q, ok, qerr := a.quotaOf(name, inst.Config[creds.InstanceKey], h)
 			if asJSON {
 				out := map[string]any{"consumption": nil, "quota": nil}

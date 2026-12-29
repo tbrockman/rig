@@ -32,13 +32,13 @@ func (stub) AssistantText(string, int) []string                            { ret
 func (stub) TailSpeechCmd(int) string                                      { return "" }
 func (stub) TailResultsCmd(int) string                                     { return "" }
 func (stub) Delivery() []agent.DeliveryPath                                { return agent.CommonDelivery() }
-func (stub) Usage(io.Reader) (agent.Consumption, bool)                     { return agent.Consumption{}, false }
+func (stub) Usage(io.Reader, string) (agent.Consumption, bool)             { return agent.Consumption{}, false }
 func (stub) QuotaRequests(map[string]string) ([]agent.QuotaRequest, error) { return nil, nil }
 func (stub) Overseer(agent.OverseerOpts) ([]string, map[string][]byte, bool) {
 	return nil, nil, false
 }
 
-func (countingHarness) Usage(events io.Reader) (agent.Consumption, bool) {
+func (countingHarness) Usage(events io.Reader, _ string) (agent.Consumption, bool) {
 	buf, _ := io.ReadAll(events)
 	var c agent.Consumption
 	for _, line := range strings.Fields(string(buf)) {

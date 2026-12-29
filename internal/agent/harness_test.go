@@ -30,7 +30,7 @@ func (stub) AssistantText(string, int) []string                      { return ni
 func (stub) TailSpeechCmd(int) string                                { return "" }
 func (stub) TailResultsCmd(int) string                               { return "" }
 func (stub) Delivery() []DeliveryPath                                { return CommonDelivery() }
-func (stub) Usage(io.Reader) (Consumption, bool)                     { return Consumption{}, false }
+func (stub) Usage(io.Reader, string) (Consumption, bool)             { return Consumption{}, false }
 func (stub) QuotaRequests(map[string]string) ([]QuotaRequest, error) { return nil, nil }
 func (stub) Overseer(OverseerOpts) ([]string, map[string][]byte, bool) {
 	return nil, nil, false
