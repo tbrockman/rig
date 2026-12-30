@@ -33,30 +33,62 @@ import (
 // proxies credentials, stopped with the VM, removed with it.
 type Instance struct {
 	VM string
-	// IP is the address the proxy sees the guest's connections come from,
-	// which its policy permits: on Linux the guest's own on the bridge,
-	// pinned to its proxy NIC; on a Mac the holder's, which relays them.
+	// IP is the guest's address on the bridge, pinned to its proxy NIC,
+	// which the proxy sees its connections come from and its policy
+	// permits. Empty on a Mac, where they come over a Unix socket.
 	IP string
 
-	// A Mac guest's proxy: its port, recorded on the VM; the address it
-	// listens on, this host's loopback; and the one the guest names, its
-	// gateway, where its holder relays the port to that loopback.
-	port          int
-	listen, reach string
+	// A Mac guest's proxy: its port, recorded on the VM, and the address the
+	// guest names it at, its gateway, where its holder relays that port to
+	// the proxy's Unix socket here.
+	port  int
+	reach string
 }
 
 // InstanceFor is the proxy of the guest vm at ip on the bridge.
 func InstanceFor(vm, ip string) Instance { return Instance{VM: vm, IP: ip} }
 
-// MacSource is where a Mac guest's connections reach its proxy from, and so
-// what its policy permits: loopback, which its holder dials it on.
-const MacSource = "127.0.0.1"
-
 // MacInstanceFor is the proxy of the Mac guest vm whose record gives it
-// port: listening on loopback here, where the guest's holder relays what the
-// guest sends to its gateway at that port.
+// port: on a Unix socket in its instance's directory, to which the guest's
+// holder relays what the guest sends to its gateway at that port.
 func MacInstanceFor(vm string, port int, gateway string) Instance {
-	return Instance{VM: vm, IP: MacSource, port: port, listen: MacSource, reach: gateway}
+	return Instance{VM: vm, port: port, reach: gateway}
+}
+
+// OnSocket is whether the proxy listens on a Unix socket (a Mac guest's)
+// rather than at an address on the bridge.
+func (i Instance) OnSocket() bool { return i.reach != "" }
+
+// Source is how the instance's policy names the guest: by its address on
+// the bridge, or on a Mac as `unix`, a client of the proxy's socket, which
+// only the operator's own processes can open and the guest's holder does.
+func (i Instance) Source() string {
+	if i.OnSocket() {
+		return "unix"
+	}
+	return "ip:" + i.IP
+}
+
+// socketName is the socket's file name in the instance's directory: eleven
+// bytes or more, so the path witmproxy binds it through is no longer than
+// its own (witmproxy's util::unix_listener).
+const socketName = "witmproxy.sock"
+
+// maxSocketPath is the longest path a Unix socket can have on macOS:
+// sun_path's 104 bytes, the terminating NUL included.
+const maxSocketPath = 103
+
+// Socket is the Unix socket a Mac guest's proxy listens on, in the
+// instance's 0700 directory, refused when its path is too long for one.
+func (i Instance) Socket() (string, error) {
+	path, err := i.under(socketName)
+	if err != nil {
+		return "", err
+	}
+	if len(path) > maxSocketPath {
+		return "", fmt.Errorf("%s's proxy would listen at %s, %d bytes, past a Unix socket's %d: a shorter VM name gives a shorter path", i.VM, path, len(path), maxSocketPath)
+	}
+	return path, nil
 }
 
 // AllocatePort picks a Mac guest's proxy port: the lowest no other VM holds,
@@ -120,13 +152,57 @@ func (i Instance) ProxyURL() string {
 	return policy.ProxyURLFor(i.IP)
 }
 
-// ProxyBind and APIBind are the addresses witmproxy is told to listen on.
-func (i Instance) ProxyBind() string {
-	host := policy.ProxyAddr
-	if i.listen != "" {
-		host = i.listen
+// Listens is where the proxy listens, for what rig prints: its bind, or what
+// keeps it from having one.
+func (i Instance) Listens() string {
+	bind, err := i.ProxyBind()
+	if err != nil {
+		return err.Error()
 	}
-	return fmt.Sprintf("%s:%d", host, i.ProxyPort())
+	return bind
+}
+
+// SocketPrivate checks what makes a Mac guest's proxy its operator's alone:
+// its socket is 0600 in a 0700 directory, which the kernel checks on every
+// connect (macOS as Linux: write permission on the socket, search on the
+// directory). Its answer says so, or what is wrong.
+func (i Instance) SocketPrivate() (string, error) {
+	sock, err := i.Socket()
+	if err != nil {
+		return "", err
+	}
+	fi, err := os.Lstat(sock)
+	if err != nil {
+		return "", fmt.Errorf("no socket at %s: the proxy is not listening there (rig proxy log %s)", sock, i.VM)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return "", fmt.Errorf("%s is not a socket", sock)
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		return "", fmt.Errorf("%s is %04o: other accounts can connect to it", sock, perm)
+	}
+	dir := filepath.Dir(sock)
+	di, err := os.Stat(dir)
+	if err != nil {
+		return "", err
+	}
+	if perm := di.Mode().Perm(); perm&0o077 != 0 {
+		return "", fmt.Errorf("%s is %04o: other accounts can reach the socket in it:  chmod 700 %s", dir, perm, dir)
+	}
+	return fmt.Sprintf("%s, %04o in a %04o directory: only you can open it", sock, fi.Mode().Perm(), di.Mode().Perm()), nil
+}
+
+// ProxyBind and APIBind are the addresses witmproxy is told to listen on:
+// the proxy's on the bridge, or on a Mac unix:<its socket>.
+func (i Instance) ProxyBind() (string, error) {
+	if i.OnSocket() {
+		sock, err := i.Socket()
+		if err != nil {
+			return "", err
+		}
+		return "unix:" + sock, nil
+	}
+	return fmt.Sprintf("%s:%d", policy.ProxyAddr, i.ProxyPort()), nil
 }
 func (i Instance) APIBind() string { return fmt.Sprintf("127.0.0.1:%d", i.APIPort()) }
 
@@ -277,6 +353,21 @@ func WitmHasUserScope() error {
 	return nil
 }
 
+// WitmHasUnixListener is whether this witm can put its proxy on a Unix
+// socket (--proxy-bind-addr unix:<path>), which a Mac guest's proxy needs:
+// on loopback, any account on the Mac could use the guest's stand-ins.
+func WitmHasUnixListener() error {
+	witm, err := Witm()
+	if err != nil {
+		return err
+	}
+	out, _ := exec.Command(witm, "service", "install", "--help").CombinedOutput()
+	if !bytes.Contains(out, []byte("unix:")) {
+		return errors.New("this witm cannot listen on a Unix socket (--proxy-bind-addr unix:<path>), which a Mac guest's proxy needs, since on loopback any account on this Mac could use the guest's stand-ins: build witmproxy from a source that has it (docs/RUNBOOK.md, section 8)")
+	}
+	return nil
+}
+
 // witm is a `witm service <verb>` for this instance, in the user scope.
 func (i Instance) witm(verb string, args ...string) (*exec.Cmd, error) {
 	witm, err := Witm()
@@ -318,8 +409,12 @@ func (i Instance) Install(password string) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
+	bind, err := i.ProxyBind()
+	if err != nil {
+		return err
+	}
 	cmd, err := i.witm("install",
-		"--proxy-bind-addr", i.ProxyBind(),
+		"--proxy-bind-addr", bind,
 		"--web-bind-addr", i.APIBind(),
 		"--auth-admin-email", AdminEmail,
 		"-y")
@@ -512,13 +607,14 @@ func PrivateRanges() []string {
 }
 
 // PolicyTOML renders a guest's proxy policy: everything forbidden by
-// default, the private networks forbidden to anyone, and the guest (by its
-// address, which Incus pins to its NIC) permitted HTTPS to the hosts its
-// manifest names and nothing else; with guest.proxy.egress internet, the
+// default, the private networks forbidden to anyone, and the guest (src: by
+// its address, which Incus pins to its NIC, or on a Mac as the proxy's
+// socket's client) permitted HTTPS to the hosts its manifest names and
+// nothing else; with guest.proxy.egress internet, the
 // guest is permitted everything, and the forbid still wins (Cedar: a forbid
 // no permit undoes). With a check that says so, which witmproxy evaluates
 // when it loads the file and refuses it if it fails.
-func PolicyTOML(ip string, rules []Rule, egress string) string {
+func PolicyTOML(src string, rules []Rule, egress string) string {
 	hosts := map[string]bool{}
 	for _, r := range rules {
 		for _, e := range r.Endpoints {
@@ -546,7 +642,7 @@ func PolicyTOML(ip string, rules []Rule, egress string) string {
 	sort.Strings(names)
 	if len(names) > 0 {
 		b.WriteString("\n[[rules]]\neffect = \"permit\"\n")
-		fmt.Fprintf(&b, "src = [\"ip:%s\"]\n", ip)
+		fmt.Fprintf(&b, "src = [%q]\n", src)
 		b.WriteString("dst = [")
 		for i, h := range names {
 			if i > 0 {
@@ -558,7 +654,7 @@ func PolicyTOML(ip string, rules []Rule, egress string) string {
 	}
 	if internet {
 		b.WriteString("\n[[rules]]\neffect = \"permit\"\n")
-		fmt.Fprintf(&b, "src = [\"ip:%s\"]\n", ip)
+		fmt.Fprintf(&b, "src = [%q]\n", src)
 		b.WriteString("dst = [\"*:*\"]\ncomment = \"guest.proxy.egress: internet; the forbid above still wins\"\n")
 	}
 	// The check names a concrete host: a wildcard permit is proven by one
@@ -572,7 +668,7 @@ func PolicyTOML(ip string, rules []Rule, egress string) string {
 			probe = "proof." + rest
 		}
 	}
-	fmt.Fprintf(&b, "\n[[checks]]\nsrc = \"ip:%s\"\n", ip)
+	fmt.Fprintf(&b, "\n[[checks]]\nsrc = %q\n", src)
 	if internet {
 		fmt.Fprintf(&b, "permit = [%q, %q, %q]\nforbid = [%q, %q]\n", probe+":443", "example.com:443", "example.com:80", "10.0.0.5:22", "192.168.1.1:443")
 	} else {
@@ -589,7 +685,7 @@ func (i Instance) WritePolicy(rules []Rule, egress string) (changed bool, err er
 	if err != nil {
 		return false, err
 	}
-	want := []byte(PolicyTOML(i.IP, rules, egress))
+	want := []byte(PolicyTOML(i.Source(), rules, egress))
 	if have, err := os.ReadFile(path); err == nil && bytes.Equal(have, want) {
 		return false, nil
 	}

@@ -971,3 +971,23 @@ func TestInitForAMacLeavesOutWhatAMacCannotGive(t *testing.T) {
 		t.Fatalf("uncommented: %v %+v", err, m.Guest)
 	}
 }
+
+// A Mac guest's proxy listens on a Unix socket named for the VM, and a
+// socket's path has 103 bytes at most: a name that would take it past them
+// is refused before anything is made, saying what to change.
+func TestAMacRefusesAProxiedNameTooLongForItsSocket(t *testing.T) {
+	t.Setenv("HOME", "/home/me")
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{{"agent", true}, {strings.Repeat("a", 60), false}} {
+		m, err := manifest.Parse([]byte("guest:\n  name: " + tc.name + "\n  image: rig-base\n  env_file: ./x.env\n  proxy:\n    credentials:\n      ANTHROPIC_API_KEY: [POST api.anthropic.com/v1/messages]\n"))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		err = macManifestCheck(m)
+		if tc.ok != (err == nil) || (err != nil && !strings.Contains(err.Error(), "a shorter VM name")) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}

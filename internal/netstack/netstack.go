@@ -66,13 +66,18 @@ type Config struct {
 	Ping func(ctx context.Context, ip netip.Addr, id, seq uint16, data []byte) bool
 	// Relays are ports of the gateway that lead somewhere on this host: a
 	// connection the guest opens to the gateway at one of them is carried
-	// to the address it names, dialed first as an allowed flow's is, and
+	// to where the relay names, dialed first as an allowed flow's is, and
 	// never judged, since this host is what the judge refuses. A holder
-	// relays one: the port of the guest's own proxy. Every other port of
-	// the gateway but DNS's is refused, as before.
-	Relays map[uint16]string
+	// relays one: the port of the guest's own proxy, to the proxy's Unix
+	// socket. Every other port of the gateway but DNS's is refused, as
+	// before.
+	Relays map[uint16]Relay
 	Logf   func(format string, args ...any)
 }
+
+// A Relay is where a relayed port of the gateway leads, as net.Dial names
+// it: "unix" and a socket's path, or "tcp" and an address.
+type Relay struct{ Network, Address string }
 
 // Stack is a running guest network.
 type Stack struct {

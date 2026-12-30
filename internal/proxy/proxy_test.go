@@ -150,8 +150,12 @@ func TestInstanceFollowsFromTheGuest(t *testing.T) {
 	if i.ProxyPort() != 3105 || i.APIPort() != 3405 {
 		t.Errorf("ports %d %d", i.ProxyPort(), i.APIPort())
 	}
-	if i.ProxyBind() != "10.207.0.1:3105" || i.APIBind() != "127.0.0.1:3405" || i.Server() != "https://127.0.0.1:3405" || i.ProxyURL() != "http://10.207.0.1:3105" {
-		t.Errorf("%q %q %q %q", i.ProxyBind(), i.APIBind(), i.Server(), i.ProxyURL())
+	bind, err := i.ProxyBind()
+	if err != nil || bind != "10.207.0.1:3105" || i.APIBind() != "127.0.0.1:3405" || i.Server() != "https://127.0.0.1:3405" || i.ProxyURL() != "http://10.207.0.1:3105" {
+		t.Errorf("%q %v %q %q %q", bind, err, i.APIBind(), i.Server(), i.ProxyURL())
+	}
+	if i.OnSocket() || i.Source() != "ip:10.207.0.5" {
+		t.Errorf("on a socket %v, source %q", i.OnSocket(), i.Source())
 	}
 	vm, ok := VMOfInstance(i.Name())
 	if !ok || vm != "agent" {
@@ -178,24 +182,36 @@ func TestInstanceFollowsFromTheGuest(t *testing.T) {
 }
 
 // On a Mac every guest has the same address, so its proxy's port is the
-// record's; the proxy listens on loopback, where the holder dials it, and the
-// guest names its gateway.
+// record's, which the guest names at its gateway; the proxy listens on a
+// Unix socket in its instance's directory, where the holder dials it.
 func TestAMacGuestsProxyIsItsRecordedPort(t *testing.T) {
+	t.Setenv("HOME", "/home/me")
 	i := MacInstanceFor("agent", 3107, "192.168.127.1")
 	if i.ProxyPort() != 3107 || i.APIPort() != 3407 {
 		t.Errorf("ports %d %d", i.ProxyPort(), i.APIPort())
 	}
-	if i.ProxyBind() != "127.0.0.1:3107" || i.APIBind() != "127.0.0.1:3407" || i.ProxyURL() != "http://192.168.127.1:3107" {
-		t.Errorf("%q %q %q", i.ProxyBind(), i.APIBind(), i.ProxyURL())
+	root, _ := i.Root()
+	bind, err := i.ProxyBind()
+	if err != nil || bind != "unix:"+root+"/witmproxy.sock" || i.APIBind() != "127.0.0.1:3407" || i.ProxyURL() != "http://192.168.127.1:3107" {
+		t.Errorf("%q %v %q %q", bind, err, i.APIBind(), i.ProxyURL())
 	}
-	// What its policy permits is the holder's loopback, not the guest's
-	// address, which every Mac guest shares.
-	if i.IP != "127.0.0.1" {
-		t.Errorf("source %q", i.IP)
+	// What its policy permits is the socket's client, not an address: every
+	// Mac guest shares one, and loopback is every local account's.
+	if !i.OnSocket() || i.Source() != "unix" || i.IP != "" {
+		t.Errorf("on a socket %v, source %q, ip %q", i.OnSocket(), i.Source(), i.IP)
 	}
-	pol := PolicyTOML(i.IP, []Rule{{Endpoints: []manifest.Endpoint{{Host: "api.example.com"}}}}, "")
-	if !strings.Contains(pol, `src = ["ip:127.0.0.1"]`) || strings.Contains(pol, "192.168.127") {
+	pol := PolicyTOML(i.Source(), []Rule{{Endpoints: []manifest.Endpoint{{Host: "api.example.com"}}}}, "")
+	if !strings.Contains(pol, `src = ["unix"]`) || !strings.Contains(pol, "[[checks]]\nsrc = \"unix\"") || strings.Contains(pol, "ip:") {
 		t.Errorf("policy:\n%s", pol)
+	}
+	// A socket's path has 103 bytes at most: a VM name that would take it
+	// past them is refused before witmproxy is asked to bind it.
+	long := MacInstanceFor(strings.Repeat("a", 63), 3108, "192.168.127.1")
+	if _, err := long.Socket(); err == nil || !strings.Contains(err.Error(), "a shorter VM name") {
+		t.Errorf("a socket path past the limit: %v", err)
+	}
+	if _, err := long.ProxyBind(); err == nil {
+		t.Error("bound a socket past the limit")
 	}
 	p, err := AllocatePort(map[int]bool{3102: true, 3103: true, 3105: true})
 	if err != nil || p != 3104 {
@@ -254,7 +270,7 @@ func TestPolicyTOMLPermitsOnlyTheManifestsHostsFromTheGuest(t *testing.T) {
 		{Var: "K", Endpoints: []manifest.Endpoint{{Host: "api.anthropic.com", Methods: []string{"POST"}, Path: "/v1/messages"}, {Host: "api.anthropic.com"}}},
 		{Var: "G", Endpoints: []manifest.Endpoint{{Host: "*.github.com"}}},
 	}
-	p := PolicyTOML("10.207.0.5", rules, "")
+	p := PolicyTOML("ip:10.207.0.5", rules, "")
 	for _, want := range []string{
 		"default = \"forbid\"\n",
 		"private = [\"10.0.0.0/8\", ",
@@ -271,7 +287,7 @@ func TestPolicyTOMLPermitsOnlyTheManifestsHostsFromTheGuest(t *testing.T) {
 		t.Errorf("hosts are listed once and values never:\n%s", p)
 	}
 	// No credentials: nothing is permitted, and there is nothing to check.
-	none := PolicyTOML("10.207.0.5", nil, "")
+	none := PolicyTOML("ip:10.207.0.5", nil, "")
 	if strings.Contains(none, "permit") || strings.Contains(none, "checks") {
 		t.Errorf("an empty grant permits something:\n%s", none)
 	}
@@ -284,7 +300,7 @@ func TestPolicyTOMLPermitsOnlyTheManifestsHostsFromTheGuest(t *testing.T) {
 // of the private networks still wins; the check says both.
 func TestPolicyTOMLWithInternetEgressPermitsEverythingButTheFloor(t *testing.T) {
 	rules := []Rule{{Var: "K", Endpoints: []manifest.Endpoint{{Host: "api.anthropic.com"}}}}
-	p := PolicyTOML("10.207.0.5", rules, manifest.EgressInternet)
+	p := PolicyTOML("ip:10.207.0.5", rules, manifest.EgressInternet)
 	for _, want := range []string{
 		"default = \"forbid\"\n",
 		"effect = \"forbid\"\ndst = [\"@private:*\"]\n",

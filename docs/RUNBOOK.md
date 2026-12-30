@@ -260,22 +260,25 @@ Privacy & Security > Local Network, macOS itself keeps the holder from LAN
 peers (the gateway excepted), and `rig verify` marks the checks that leaves
 unproven as advisory, naming the setting.
 
-**Proxied credentials** (section 6) need `witm` on PATH. witmproxy publishes
-no macOS binary, so build it from its repository, which needs nothing but a
-Rust toolchain (nix has one); then `rig proxy setup` checks it, and that is
-all a Mac needs:
+**Proxied credentials** (section 6) need `witm` on PATH, one that can listen
+on a Unix socket (`witm service install --help` names `unix:`). witmproxy
+publishes no macOS binary, so build it from its repository with nixpkgs'
+Rust, whose build of cel-cpp uses Xcode's clang (in the repository's own dev
+shell, Bazel fails its layering check with nix's); then `rig proxy setup`
+checks it, and that is all a Mac needs:
 
 ```bash
 cd <witmproxy's repository>   # ezcorg/mono; the crate is src/apps/witmproxy
-nix shell nixpkgs#cargo nixpkgs#rustc -c cargo install --locked --path src/apps/witmproxy --root ~/.local
+nix shell nixpkgs#cargo nixpkgs#rustc -c cargo install --force --locked --path src/apps/witmproxy --root ~/.local
 rig proxy setup
 ```
 
 Each guest's proxy is a LaunchAgent of yours, `co.ez.witmproxy.rig-<vm>`,
 with its state in `~/.witmproxy/instances/rig-<vm>`; it lives with your login
 session, as the holders do. The guest reaches it at `192.168.127.1:<port>`,
-which its holder relays to `127.0.0.1:<port>` here; the port is the one
-`rig apply` recorded (`rig doctor <vm>` says which). There is no bridge, no
+the port `rig apply` recorded, which its holder relays to the proxy's socket,
+`witmproxy.sock` in that directory: 0600 in a 0700 directory, so no other
+account can connect (`rig doctor <vm>` checks both). There is no bridge, no
 ACL and no firewall rule. NixOS guests only, so far.
 
 `make test` runs on a Mac too, the framework's tests with it; the integration

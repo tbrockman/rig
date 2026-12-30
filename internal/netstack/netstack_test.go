@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -223,25 +225,52 @@ func testCtx(t *testing.T) context.Context {
 	return ctx
 }
 
+// shortTempDir is a temporary directory short enough to hold a Unix socket:
+// t.TempDir's carries the test's name, past macOS's 103 bytes.
+func shortTempDir(t *testing.T) string {
+	dir, err := os.MkdirTemp("", "ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// echoUnix is a Unix socket that echoes, as echoTCP; its path.
+func echoUnix(t *testing.T) string {
+	path := filepath.Join(shortTempDir(t), "echo.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go serveEcho(ln)
+	return path
+}
+
 func echoTCP(t *testing.T) net.Listener {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}()
-		}
-	}()
+	go serveEcho(ln)
 	return ln
+}
+
+// serveEcho sends each connection to ln back what it reads, until its
+// writer closes.
+func serveEcho(ln net.Listener) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer c.Close()
+			_, _ = io.Copy(c, c)
+		}()
+	}
 }
 
 // waitDenial waits for a refusal of proto to addr.
@@ -345,10 +374,16 @@ func TestTheGuestsOwnNetworkIsRefused(t *testing.T) {
 // both halves of the conversation; the gateway's other ports stay refused,
 // and a relay whose far end is down resets the guest at once.
 func TestTheGatewayRelaysItsRelayedPortAndNothingElse(t *testing.T) {
+	// The proxy's socket, as a holder relays it; and a relay whose far end
+	// has nothing listening.
+	sock := filepath.Join(shortTempDir(t), "witmproxy.sock")
 	r := setup(t, func(c *Config) {
-		c.Relays = map[uint16]string{3105: "127.0.0.1:3105", 3107: "127.0.0.1:3107"}
+		c.Relays = map[uint16]Relay{
+			3105: {Network: "unix", Address: sock},
+			3107: {Network: "tcp", Address: "127.0.0.1:3107"},
+		}
 	})
-	r.w.route("tcp", "127.0.0.1:3105", echoTCP(t).Addr().String())
+	r.w.route("unix", sock, echoUnix(t))
 	c, err := r.g.dialTCP(testCtx(t), netip.AddrPortFrom(Gateway, 3105))
 	if err != nil {
 		t.Fatal(err)
@@ -378,7 +413,7 @@ func TestTheGatewayRelaysItsRelayedPortAndNothingElse(t *testing.T) {
 	}
 	r.w.mu.Lock()
 	defer r.w.mu.Unlock()
-	if strings.Join(r.w.dialed, ",") != "tcp 127.0.0.1:3105,tcp 127.0.0.1:3107" {
+	if strings.Join(r.w.dialed, ",") != "unix "+sock+",tcp 127.0.0.1:3107" {
 		t.Fatalf("the host dialed %v", r.w.dialed)
 	}
 }

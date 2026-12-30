@@ -50,24 +50,25 @@ func (n *Stack) judge(ip netip.Addr) string {
 func (n *Stack) forwardTCP(r *tcp.ForwarderRequest) {
 	id := r.ID()
 	dst := netip.AddrPortFrom(addrOf(id.LocalAddress), id.LocalPort)
-	target := ""
+	var to Relay
+	relayed := false
 	if dst.Addr() == Gateway {
-		target = n.cfg.Relays[dst.Port()]
+		to, relayed = n.cfg.Relays[dst.Port()]
 	}
-	if target == "" {
+	if !relayed {
 		if why := n.judge(dst.Addr()); why != "" {
 			n.deny("tcp", dst.String(), why)
 			r.Complete(true)
 			return
 		}
-		target = dst.String()
+		to = Relay{Network: "tcp", Address: dst.String()}
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
-	out, err := n.cfg.Dial(ctx, "tcp", target)
+	out, err := n.cfg.Dial(ctx, to.Network, to.Address)
 	cancel()
 	if err != nil {
-		if target != dst.String() {
-			n.cfg.Logf("netstack: %s leads to %s, which refused: %v", dst, target, err)
+		if relayed {
+			n.cfg.Logf("netstack: %s leads to %s, which refused: %v", dst, to.Address, err)
 		}
 		r.Complete(true)
 		return

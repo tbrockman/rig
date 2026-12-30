@@ -70,13 +70,21 @@ the Mac's. What was chosen, and why:
 - **Proxied credentials, by relay.** Linux's proxy NIC has no counterpart
   and needs none: every packet of the guest's already passes its holder, so
   the holder relays one port of the gateway, the guest's proxy's, to that
-  guest's witmproxy on loopback, dialing it before it accepts the guest's
-  connection, so a stopped proxy is a refusal in the guest. Every Mac guest
-  has the same address, so the port is recorded at apply
-  (`user.rig.proxy.port`, the lowest free in Linux's range) rather than
-  following from it. The proxy is witmproxy's own LaunchAgent, made by the
-  same `witm service install --user`, and its policy permits 127.0.0.1, where
-  the holder dials from (added the same day).
+  guest's witmproxy, dialing it before it accepts the guest's connection, so
+  a stopped proxy is a refusal in the guest. Every Mac guest has the same
+  address, so the port is recorded at apply (`user.rig.proxy.port`, the
+  lowest free in Linux's range) rather than following from it. The proxy is
+  witmproxy's own LaunchAgent, made by the same `witm service install
+  --user` (added the same day).
+- **The proxy listens on a Unix socket**, `witmproxy.sock` in the
+  instance's 0700 directory, 0600: what the guest's pinned address is on
+  Linux, the socket's permissions are here. First it listened on loopback,
+  with a policy permitting 127.0.0.1, and a stand-in sent from the Mac itself
+  got the real value, from any account. witmproxy gained the listener for
+  this (`--proxy-bind-addr unix:<path>`, bound as icanhaz binds its own) and
+  a policy source for its clients, `unix`, since they have no address. The
+  socket's path is named for the VM and has 103 bytes at most, so `rig
+  apply` refuses a proxied VM name that would pass them.
 
 Corrected since the spike: the framework restarts a rebooting guest in place,
 after a panic too, so the VM stays Running; "a panic is not reported" was a
@@ -86,12 +94,10 @@ id, and records who stopped a VM; `rig doctor` shows both.
 Weak: nothing runs a Mac's VMs under test, so the proof is `rig verify`
 against live guests on one Mac. `rig agent` was not run in a NixOS guest on a
 Mac. No verb removes a volume left behind (it is a file under the store).
-Importing fingerprints the whole disk: a minute for 60 GiB of macOS. And a
-guest's proxy cannot tell it from any other process on the Mac, since all of
-them reach it from 127.0.0.1: a stand-in leaked from the guest works from the
-Mac too, for any local user, where on Linux only the guest's pinned address
-may use it. Closing that needs witmproxy to listen where only the holder can
-connect, such as a unix socket in the instance's 0700 directory.
+Importing fingerprints the whole disk: a minute for 60 GiB of macOS. A
+guest's leaked stand-in still works from the operator's own processes, which
+can read the env file anyway; on Linux only the guest's pinned address may
+use it.
 
 ## 2026-12-28: macOS hosts, and macOS guests (decided; built 2026-12-30)
 

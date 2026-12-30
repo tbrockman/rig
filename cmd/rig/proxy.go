@@ -92,7 +92,12 @@ func (a *app) proxyPreflight(inst *incus.Instance) error {
 		return err
 	}
 	if a.onMac() {
-		return nil
+		if err := proxy.WitmHasUnixListener(); err != nil {
+			return err
+		}
+		pi, _ := a.proxyInstanceOf(inst)
+		_, err := pi.Socket()
+		return err
 	}
 	if on, known := proxy.Linger(); known && !on {
 		note("WARNING: your session manager does not linger, so %s's proxy stops when you log out:  rig proxy setup", inst.Name)
@@ -195,7 +200,7 @@ func (a *app) proxyGrant(inst *incus.Instance, pi proxy.Instance, rules []proxy.
 		if err := pi.Install(password); err != nil {
 			return fmt.Errorf("making %s's proxy: %w", inst.Name, err)
 		}
-		note("made %s's proxy: witmproxy instance %s, listening at %s", inst.Name, pi.Name(), pi.ProxyBind())
+		note("made %s's proxy: witmproxy instance %s, listening at %s", inst.Name, pi.Name(), pi.Listens())
 	}
 	changed, err := pi.WritePolicy(rules, inst.Config[proxy.EgressKey])
 	if err != nil {
@@ -327,8 +332,9 @@ func (a *app) proxyCmd() *cobra.Command {
 			"manifest names and nothing else; with guest.proxy.egress: internet,\n" +
 			"everything its own network may reach, this Mac and the LAN still refused.\n" +
 			"The guest reaches it at its gateway, " + vz.Gateway.String() + ", on a port its record\n" +
-			"holds; its holder relays that port to the proxy on this Mac's loopback, and\n" +
-			"nothing else changes in the guest's network, so `rig verify` still holds.\n" +
+			"holds; its holder relays that port to the proxy's Unix socket, in its\n" +
+			"instance's directory, which only you can open. Nothing else changes in the\n" +
+			"guest's network, so `rig verify` still holds.\n" +
 			"A NixOS guest only, so far. `rig proxy setup` checks this Mac is ready."
 	}
 	cmd.AddCommand(a.proxySetupCmd(), a.proxyStatusCmd(), a.proxyLogCmd())
@@ -399,11 +405,11 @@ func (a *app) proxySetupCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "report what would change in Incus")
 	if a.onMac() {
-		cmd.Short = "Check this Mac is ready: witmproxy, able to run as you"
-		cmd.Long = "Checks that `witm` is on PATH. That is all a Mac needs: each guest's proxy\n" +
-			"is a LaunchAgent of yours, which rig start makes, and the guest reaches it\n" +
-			"through its holder, which needs no bridge, no firewall rule and no root.\n" +
-			"Changes nothing; safe to run again."
+		cmd.Short = "Check this Mac is ready: witmproxy, able to run as you on a Unix socket"
+		cmd.Long = "Checks that `witm` is on PATH and can listen on a Unix socket. That is all a\n" +
+			"Mac needs: each guest's proxy is a LaunchAgent of yours, which rig start\n" +
+			"makes, and the guest reaches its socket through its holder, which needs no\n" +
+			"bridge, no firewall rule and no root. Changes nothing; safe to run again."
 	}
 	return cmd
 }
@@ -414,9 +420,12 @@ func (a *app) vzProxySetup() error {
 	if err := proxy.WitmHasUserScope(); err != nil {
 		return err
 	}
+	if err := proxy.WitmHasUnixListener(); err != nil {
+		return err
+	}
 	witm, _ := proxy.Witm()
 	note("witmproxy at %s can run as you: each guest's proxy is a LaunchAgent of yours, which lives with your login session as the VMs' holders do", witm)
-	note("nothing else to set up on a Mac: each guest's holder relays its proxy's port, and its network is otherwise as it was")
+	note("nothing else to set up on a Mac: each guest's holder relays its proxy's port to the proxy's Unix socket, which only you can open, and its network is otherwise as it was")
 	note("next: guest.proxy.credentials in a rig.yaml, then rig apply -f and rig start; rig doctor <vm> checks it all")
 	return nil
 }
@@ -484,7 +493,7 @@ func (a *app) proxyStatusCmd() *cobra.Command {
 				case !pi.Installed():
 					detail += "; proxy not made yet (rig start does)"
 				case pi.Running():
-					detail += "; proxy running at " + pi.ProxyBind()
+					detail += "; proxy running at " + pi.Listens()
 				default:
 					detail += "; proxy stopped"
 					if inst.Running() {
@@ -560,11 +569,12 @@ func (a *app) doctorProxy(inst *incus.Instance, check func(string, bool, string)
 	if a.onMac() {
 		detail := "none recorded:  rig apply -f"
 		if ok {
-			detail = fmt.Sprintf("%d: %s:%d in the guest, which its holder relays to 127.0.0.1:%d here", pi.ProxyPort(), vz.Gateway, pi.ProxyPort(), pi.ProxyPort())
+			detail = fmt.Sprintf("%d: %s:%d in the guest, which its holder relays to the proxy's socket here", pi.ProxyPort(), vz.Gateway, pi.ProxyPort())
 		}
 		check("proxy port", ok, detail)
-		// What the bridge's pinned address gives on Linux, loopback cannot.
-		info("proxy source", "the proxy sees the holder at 127.0.0.1, so a leaked stand-in works from any process on this Mac, any user's, as well as from the guest (on Linux, from the guest alone)")
+		// What the bridge's pinned address is on Linux, the socket's
+		// permissions are here: no other account reaches the proxy.
+		info("proxy source", "its Unix socket, which only you can open: a leaked stand-in works from the guest, or from your own processes, which can read the env file anyway")
 	} else {
 		check("proxy nic", ok, firstNonEmpty(pi.IP, "none on "+policy.ProxyNetwork+":  rig apply -f, with the VM stopped"))
 	}
@@ -576,6 +586,12 @@ func (a *app) doctorProxy(inst *incus.Instance, check func(string, bool, string)
 	if err := proxy.WitmHasUserScope(); err != nil {
 		check("witmproxy", false, lastLine(err.Error()))
 		return proxied
+	}
+	if a.onMac() {
+		if err := proxy.WitmHasUnixListener(); err != nil {
+			check("witmproxy", false, err.Error())
+			return proxied
+		}
 	}
 	if !ok {
 		return proxied
@@ -599,11 +615,11 @@ func (a *app) doctorProxy(inst *incus.Instance, check func(string, bool, string)
 	}
 	switch {
 	case !pi.Installed() && !inst.Running():
-		info("proxy", pi.Name()+" at "+pi.ProxyBind()+" (made at start)")
+		info("proxy", pi.Name()+" at "+pi.Listens()+" (made at start)")
 	case !pi.Installed():
 		check("proxy", false, pi.Name()+" was never made:  rig creds "+name+" <env-file>")
 	case !pi.Running() && !inst.Running():
-		info("proxy", pi.Name()+" at "+pi.ProxyBind()+" (stopped with the VM)")
+		info("proxy", pi.Name()+" at "+pi.Listens()+" (stopped with the VM)")
 	case !pi.Running():
 		check("proxy", false, pi.Name()+" is not running while the VM is:  rig creds "+name+" <env-file>;  rig proxy log "+name)
 	default:
@@ -612,7 +628,14 @@ func (a *app) doctorProxy(inst *incus.Instance, check func(string, bool, string)
 			check("proxy", false, lastLine(err.Error()))
 			break
 		}
-		check("proxy", true, pi.Name()+" at "+pi.ProxyBind())
+		check("proxy", true, pi.Name()+" at "+pi.Listens())
+		if pi.OnSocket() {
+			if detail, err := pi.SocketPrivate(); err != nil {
+				check("proxy socket", false, err.Error())
+			} else {
+				check("proxy socket", true, detail)
+			}
+		}
 		if p, err := c.RigPlugin(); err != nil || p == nil {
 			check("proxy plugin", false, proxy.PluginID+" is not in it:  rig creds "+name+" <env-file>")
 		} else if !p.Enabled {

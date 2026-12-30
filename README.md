@@ -60,10 +60,10 @@ every private range unless a port or forward is granted.
 - `rig image build --macos` makes a macOS guest from Apple's restore image.
   At most two run at once.
 - `guest.proxy` works for NixOS guests: each guest's holder relays one port
-  of its gateway to that guest's witmproxy on this Mac's loopback. The proxy
-  sees every connection come from 127.0.0.1, so a stand-in that leaks from
-  the guest also works from any process on the Mac, whoever's; on Linux it
-  works from the guest alone.
+  of its gateway to that guest's witmproxy, on a Unix socket only your
+  account can open. A stand-in that leaks works from the guest and from your
+  own processes, which can read the real values anyway; on Linux, from the
+  guest alone. It needs a witmproxy that listens on a socket (RUNBOOK §8).
 - Not on a Mac: device passthrough, pinned CPUs, input and `rig mount`. Not
   in a macOS guest yet: volumes, `guest.proxy` and `rig agent`. Its
   `env_file` is `/var/run/rig/env`, on a tmpfs rig mounts.

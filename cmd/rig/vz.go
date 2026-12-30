@@ -182,6 +182,13 @@ func macManifestCheck(m *manifest.Manifest) error {
 	if m.Guest.Input == manifest.InputHost {
 		no = append(no, "guest.input: a Mac lends its keyboard and mouse to no VM")
 	}
+	if m.Proxied() {
+		// The proxy's Unix socket is named for the VM, and a socket's path
+		// has a limit.
+		if _, err := proxy.MacInstanceFor(m.Guest.Name, 0, vz.Gateway.String()).Socket(); err != nil {
+			no = append(no, "guest.proxy: "+err.Error())
+		}
+	}
 	if len(no) == 0 {
 		return nil
 	}
@@ -396,8 +403,8 @@ func (a *app) vzReconcileProxy(inst *incus.Instance, proxied, dryRun bool) ([]st
 			return nil, err
 		}
 		value = strconv.Itoa(port)
-		change = fmt.Sprintf("%s: <unset> -> %d (the guest reaches its proxy at %s:%d, which its holder relays to 127.0.0.1:%d here)",
-			vz.ProxyPortKey, port, vz.Gateway, port, port)
+		change = fmt.Sprintf("%s: <unset> -> %d (the guest reaches its proxy at %s:%d, which its holder relays to the proxy's Unix socket here)",
+			vz.ProxyPortKey, port, vz.Gateway, port)
 		if inst.Running() {
 			change += " (" + inst.Name + " is running; its holder relays the port from its next start:  rig restart " + inst.Name + ")"
 		}

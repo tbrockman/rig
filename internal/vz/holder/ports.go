@@ -34,7 +34,8 @@ func recordedForwards(r *rvz.Record) []int {
 }
 
 // recordedProxyPort is the port of the guest's own proxy, which its gateway
-// relays to this host's loopback; 0 for a guest that proxies nothing.
+// relays to the proxy's Unix socket here; 0 for a guest that proxies
+// nothing.
 func recordedProxyPort(r *rvz.Record) int {
 	p, err := strconv.Atoi(r.Config[rvz.ProxyPortKey])
 	if err != nil || p < 1 || p > 65535 {

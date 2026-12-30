@@ -389,9 +389,18 @@ From running a DAW with a passed-through USB audio interface.
   `KeepAlive` on failure: it starts at login, holding no rules, since every
   stop empties them first. `launchctl print gui/<uid>/<label>` gives a job's
   own state on the line one tab in; nested sections have their own.
-- **A Mac guest's proxy sees 127.0.0.1**, the holder, for every guest and for
-  any other process on the Mac: a stand-in sent from the Mac itself was
-  replaced by the real value, as from the guest.
+- **witmproxy takes a plugin built for its own interface only** (30 December
+  2026): 0.0.10 refuses one built for `witmproxy:plugin@0.0.8`, so
+  `plugin/wit` follows the witm rig runs with, on every host. It verifies
+  Ed25519 signatures only, while `wasmsign2 keygen` (wasmsign2-cli 0.3.1)
+  makes an SLH-DSA pair unless `-a ed25519` says otherwise: a component
+  signed with one is refused as "verify the component's signature", without
+  a word about the algorithm.
+- **A Unix socket's mode holds on a Mac**: `connect` needs write permission
+  on the socket (mode 000 or read-only gives `EACCES`, its owner's too) and
+  search permission on its directory, as on Linux. So a guest's proxy is on
+  a socket, 0600 in its instance's 0700 directory: on loopback, a stand-in
+  sent from the Mac itself got the real value, from any account.
 - **macOS has had `mount_tmpfs` since 11**, a guest's too: as root,
   `mount_tmpfs -s 1m /private/var/run/rig` works, and `mount` then says
   `tmpfs on /private/var/run/rig (tmpfs, local)`, which is what rig checks

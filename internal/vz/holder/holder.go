@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -29,6 +28,7 @@ import (
 
 	"github.com/tbrockman/rig/internal/guestd"
 	"github.com/tbrockman/rig/internal/netstack"
+	"github.com/tbrockman/rig/internal/proxy"
 	rvz "github.com/tbrockman/rig/internal/vz"
 	"github.com/tbrockman/rig/internal/vz/guestdbin"
 )
@@ -167,9 +167,15 @@ func (h *holder) run() error {
 		nicFile = nicEnd
 		ncfg := netstack.Config{GuestMAC: mac, Judge: netstack.HostJudge, Logf: h.logf}
 		if port := recordedProxyPort(h.rec); port != 0 {
-			to := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-			ncfg.Relays = map[uint16]string{uint16(port): to}
-			h.logf("holder: %s:%d leads to the guest's proxy, at %s", netstack.Gateway, port, to)
+			// The guest's proxy listens on a Unix socket only this user can
+			// open, which the guest reaches at its gateway through here.
+			sock, err := proxy.MacInstanceFor(h.rec.Name, port, netstack.Gateway.String()).Socket()
+			if err != nil {
+				h.logf("holder: no way to the guest's proxy: %v", err)
+			} else {
+				ncfg.Relays = map[uint16]netstack.Relay{uint16(port): {Network: "unix", Address: sock}}
+				h.logf("holder: %s:%d leads to the guest's proxy, at %s", netstack.Gateway, port, sock)
+			}
 		}
 		h.net, err = netstack.New(link, ncfg)
 		if err != nil {
