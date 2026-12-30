@@ -12,15 +12,18 @@ SOURCES := Cargo.toml $(wildcard src/*.rs) $(shell find wit -type f)
 
 all: $(OUT)
 
+# wasmsign2-cli 0.3: 0.2 cannot make or sign with an SLH-DSA key.
 wasmsign:
-	@command -v wasmsign2 >/dev/null 2>&1 || cargo install wasmsign2-cli
+	@wasmsign2 --version 2>/dev/null | grep -q '^wasmsign2-cli 0\.3\.' || cargo install --locked wasmsign2-cli@0.3.1
 
 # Grouped target (&:): one keygen writes both files, so losing either regenerates
 # the pair. Order-only (|) so the tool check never marks the keys stale: the
 # public key is compiled into the component, so regenerating the pair changes
 # the plugin's identity. key.secret stays out of git; key.public is in it.
+# SLH-DSA-SHA2-128s: post-quantum, and what witmproxy verifies since wasmsign2 0.3.
 key.secret key.public &: | wasmsign
-	wasmsign2 keygen --public-key key.public --secret-key key.secret
+	wasmsign2 keygen -a slh-dsa-sha2-128s --public-key key.public --secret-key key.secret
+	chmod 600 key.secret
 
 $(BUILT): $(SOURCES) key.public
 	cargo build --release --target wasm32-wasip2

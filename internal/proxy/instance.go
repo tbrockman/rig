@@ -328,7 +328,7 @@ func fileExists(path string) bool {
 // --- witm, witmproxy's CLI -----------------------------------------------------
 
 // ErrNoWitm is what every proxy verb reports when witmproxy is not installed.
-var ErrNoWitm = errors.New("no `witm` on PATH: witmproxy is not installed on this host.\n  cargo install witmproxy   # or a release binary; docs/RUNBOOK.md")
+var ErrNoWitm = errors.New("no `witm` on PATH: witmproxy is not installed on this host; build it from source (docs/RUNBOOK.md, section 6)")
 
 // Witm is the CLI's path.
 func Witm() (string, error) {

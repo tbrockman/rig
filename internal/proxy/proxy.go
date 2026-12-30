@@ -66,6 +66,11 @@ var plugin []byte
 // Plugin returns the embedded component.
 func Plugin() []byte { return plugin }
 
+// PluginNeeds is what a witm must take for Plugin to install: the interface
+// it is built for (plugin/wit, which witmproxy matches exactly) and the
+// algorithm of the key it is signed with (plugin/key.public).
+const PluginNeeds = "witmproxy:plugin@0.0.10, signed with SLH-DSA-SHA2-128s"
+
 // Rule is what the plugin is told about one credential.
 type Rule struct {
 	Placeholder string

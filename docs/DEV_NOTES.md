@@ -391,12 +391,12 @@ From running a DAW with a passed-through USB audio interface.
   own state on the line one tab in; nested sections have their own.
 - **witmproxy takes a plugin built for its own interface only** (30 December
   2026): 0.0.10 refuses one built for `witmproxy:plugin@0.0.8`, so
-  `plugin/wit` follows the witm rig runs with, on every host. A witm built
-  with wasmsign2 0.2 verifies Ed25519 signatures only, while `wasmsign2
-  keygen` (wasmsign2-cli 0.3.1) makes an SLH-DSA pair unless `-a ed25519`
-  says otherwise: such a witm refuses a component signed with one as "verify
-  the component's signature", without a word about the algorithm. With
-  wasmsign2 0.3 it verifies both.
+  `plugin/wit` follows the witm rig runs with, on every host. The plugin's
+  key is SLH-DSA-SHA2-128s since that day, and a witm built with wasmsign2
+  0.2 (before mono's af049d77) verifies Ed25519 only: it refuses the plugin
+  as "verify the component's signature", without a word about the
+  algorithm. `wasmsign2 keygen` (wasmsign2-cli 0.3) makes an SLH-DSA pair
+  unless `-a ed25519` says otherwise.
 - **A Unix socket's mode holds on a Mac**: `connect` needs write permission
   on the socket (mode 000 or read-only gives `EACCES`, its owner's too) and
   search permission on its directory, as on Linux. So a guest's proxy is on

@@ -222,7 +222,8 @@ func (a *app) proxyGrant(inst *incus.Instance, pi proxy.Instance, rules []proxy.
 		return err
 	}
 	if err := c.InstallPlugin(proxy.Plugin()); err != nil {
-		return fmt.Errorf("installing %s in %s's proxy: %w", proxy.PluginID, inst.Name, err)
+		return fmt.Errorf("installing %s in %s's proxy: %w\n  rig's plugin is %s; a witm that refuses it is older than that: build it from source (docs/RUNBOOK.md, section 6)",
+			proxy.PluginID, inst.Name, err, proxy.PluginNeeds)
 	}
 	if err := c.SetRules(proxy.RulesJSON(rules)); err != nil {
 		return err

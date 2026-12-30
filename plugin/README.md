@@ -38,7 +38,8 @@ make test       # the rules, on the host
 `key.secret` is not in git. The public half is compiled into the component,
 so a component signed with a different key is a different plugin to
 witmproxy; a release should be signed with the key whose `key.public` is
-here.
+here. The key is SLH-DSA-SHA2-128s (post-quantum), which takes wasmsign2-cli
+0.3 to sign with and a witm built with wasmsign2 0.3 to verify.
 
 The WIT package under `wit/` is a copy of witmproxy's `witmproxy:plugin`
 world at the version this plugin targets.

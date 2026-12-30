@@ -164,9 +164,14 @@ stops it with the VM, removes it with `rig rm`. No root for any of that.
 Once per host:
 
 ```bash
-cargo install witmproxy            # or a release binary; `witm` on PATH, with --user
+cd <witmproxy's repository>        # ezcorg/mono; the crate is src/apps/witmproxy
+nix develop -c cargo install --locked --path src/apps/witmproxy --root ~/.local   # `witm` on PATH
 rig proxy setup                    # the bridge rigproxy0, witm, lingering; the ufw rule under sudo
 ```
+
+From source, because rig's plugin needs a witm that takes
+`witmproxy:plugin@0.0.10` and SLH-DSA signatures, which no release does yet
+(crates.io's is 0.0.6); `rig` says so when a witm refuses the plugin.
 
 `rig proxy setup` also does the two things the proxies need of the host,
 saying what it does; `--dry-run` only says. The proxies are units of your

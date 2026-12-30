@@ -1,4 +1,4 @@
-package witmproxy:plugin@0.0.8;
+package witmproxy:plugin@0.0.10;
 
 interface capabilities {
     use wasi:http/types@0.3.0.{request, response};
@@ -24,10 +24,181 @@ interface capabilities {
         debug: async func(message: string) -> result<_, capability-error>;
     }
 
-    /// A resource for annotating/labeling content
+    // --------------------------------------------------------------------------
+    // Served by icanhaz: `inference` and `annotator`
+    // --------------------------------------------------------------------------
+    //
+    // These two are not served by witmproxy. The grant behind each is held at
+    // the icanhaz daemon for the plugin, and the daemon admits every call
+    // against it: `scope.allow` is written in the daemon's environment for the
+    // kind, not in this interface's, and witmproxy only carries the call. The
+    // plugin never sees a key or a token. Without a daemon
+    // (`--plugins-icanhaz off`) neither exists: the provider returns `none`.
+
+    /// What went wrong with a call icanhaz serves.
+    variant service-error {
+        /// Not granted, revoked, or outside the grant's scope (a budget, a
+        /// model the grant does not allow): `denied` carries the gate's
+        /// sentence, `unavailable` a grant that is gone.
+        capability(capability-error),
+        /// icanhaz could not be reached, or did not answer within the deadline.
+        unreachable(string),
+        /// The provider answered with an error.
+        failed(string),
+    }
+
+    /// Who said a chat turn. Tools are not offered: a plugin has an event's
+    /// worth of time and nothing to run a tool with.
+    /// TODO: tools, when plugins gain capabilities worth calling from a model.
+    enum role { user, assistant }
+
+    /// One chat turn.
+    record message { role: role, content: string }
+
+    record completion-request {
+        /// One the grant allows and icanhaz has configured.
+        model: string,
+        system: option<string>,
+        messages: list<message>,
+        /// 0: the daemon's default ceiling.
+        max-tokens: u32,
+        temperature: option<f32>,
+    }
+
+    /// What the provider reported the call cost.
+    record usage { input-tokens: u64, output-tokens: u64 }
+
+    /// The whole answer, and what it cost.
+    record completion { text: string, usage: usage }
+
+    /// A model, under the plugin's inference grant (`capability-kind.inference`).
+    ///
+    /// The grant's `allow` is admitted by icanhaz on every call, in its
+    /// inference environment: `call.args.request.model`, `state.tokens` (this
+    /// grant's spend, reservations of calls in flight included) and
+    /// `state.day_tokens` (the provider's spend today):
+    ///
+    /// ```text
+    /// inference: allow: "state.tokens < 30000 && call.args.request.model == 'claude-haiku-5-5'"
+    /// ```
+    resource inference-client {
+        /// The whole answer as a string: the common case.
+        complete: async func(request: completion-request) -> result<completion, service-error>;
+        /// The answer as it is generated: UTF-8 text on the stream; the
+        /// future resolves when it ends, with the usage or what went wrong.
+        %stream: async func(request: completion-request) -> result<tuple<stream<u8>, future<result<usage, service-error>>>, service-error>;
+        /// The models this grant may use.
+        models: async func() -> result<list<string>, service-error>;
+    }
+
+    // The annotator's records mirror `icanhaz:annotate/types@0.1.0`, field for
+    // field, so a plugin's item is the daemon's item.
+
+    /// One piece of an item's content: `role` is `text` (UTF-8), `transcript`
+    /// (UTF-8) or `image` (bytes of `media-type`); a role the annotator does
+    /// not use is ignored.
+    record annotation-part { role: string, media-type: string, data: list<u8> }
+
+    record annotation-field { name: string, value: string }
+
+    /// Something to be judged.
+    record annotation-item {
+        /// A URL, or empty for content with no address; canonicalised by the
+        /// annotator, which returns the canonical form in the outcome.
+        subject: string,
+        /// A hint for the rubric: `video`, `article`, `post`, `comment`.
+        medium: string,
+        /// What identifies the content (`title`, `channel`, ...): part of its digest.
+        metadata: list<annotation-field>,
+        /// What changes between loads (`views`, `published`): shown to the
+        /// model, not part of the digest, so a reload is still a hit.
+        context: list<annotation-field>,
+        parts: list<annotation-part>,
+    }
+
+    /// A label the rubric declares, 0 (does not apply) to 1000 (certainly applies).
+    record annotation-label { name: string, score: u16 }
+
+    record annotation-producer {
+        /// The annotator's identifier (minted for annotating; not the daemon's identity).
+        annotator: string,
+        /// The model, or `rules` when no model ran.
+        model: string,
+        /// The version of the public criteria.
+        rubric: string,
+    }
+
+    /// The shareable record: a judgement of this content under these criteria.
+    record annotation {
+        subject: string,
+        /// `sha256:<hex>` over what was judged.
+        content: string,
+        labels: list<annotation-label>,
+        /// One or two sentences on the labels, for a human.
+        reason: string,
+        producer: annotation-producer,
+        /// Unix seconds.
+        created: u64,
+        extensions: list<annotation-field>,
+    }
+
+    enum annotation-status {
+        annotated,
+        /// Not stored yet, and not ready within the wait: ask again later.
+        pending,
+        /// Inference refused this item's batch (a model, a clause over the
+        /// request, no inference grant); `detail` is the gate's sentence.
+        /// A spent budget is `budget`, not this.
+        denied,
+        /// The model answered and its answer could not be used.
+        failed,
+        /// The annotator grant is gone (revoked, or never usable): what a
+        /// call would have answered as `capability(unavailable)`, for work
+        /// that went on in the background.
+        unavailable,
+        /// The grant's own scope refused the item, and would have admitted
+        /// it had nothing been spent: a clause over what the grant has used
+        /// (`state.tokens`, `state.day_tokens`, `state.calls`, …). Since
+        /// 0.0.10.
+        budget,
+        /// No answer could be had from the model: the provider answered an
+        /// error or did not answer, or the host's call to icanhaz ended
+        /// without one. Since 0.0.10.
+        ///
+        /// TODO: `budget` and `unreachable` travel from icanhaz as fixed
+        /// prefixes of the outcome's `detail` (`icanhaz:annotate@0.1.0` has
+        /// no such cases); make them real cases there when that interface
+        /// next takes a version for its own reasons.
+        unreachable,
+    }
+
+    enum annotation-source { model, rules, store }
+
+    /// The user's verdict, from their private policy over the labels.
+    enum annotation-verdict { worth-it, not-worth-it, undecided }
+
+    record annotation-outcome {
+        /// The canonical subject, also when nothing was annotated.
+        subject: string,
+        status: annotation-status,
+        annotation: option<annotation>,
+        source: option<annotation-source>,
+        verdict: option<annotation-verdict>,
+        detail: option<string>,
+    }
+
+    /// Labels content under the rubric the user keeps at icanhaz, and gives
+    /// their verdict (`capability-kind.annotator`). The model calls it makes
+    /// are paid from an inference grant lent to it: the plugin's own when it
+    /// also holds `inference`, else one asked for on its behalf whose scope
+    /// is the annotator capability's `allow` (in the inference environment:
+    /// `allow: "state.tokens < 30000"`).
     resource annotator-client {
-        /// Annotate the provided content (extract and store features + metadata)
-        annotate: async func(content: content) -> result<_, capability-error>;
+        /// One outcome per item, in order. Stored answers come back at once.
+        /// For the rest witmproxy asks icanhaz to annotate and waits up to
+        /// `wait-ms`; what is not ready by then is `pending`, and the work
+        /// carries on in the background so the next call finds it stored.
+        annotate: async func(items: list<annotation-item>, wait-ms: u32) -> result<list<annotation-outcome>, service-error>;
     }
 
     /// A resource for storing key-value pairs local to the plugin (sandboxed and inaccessible elsewhere)
@@ -60,6 +231,7 @@ interface capabilities {
         annotator: async func() -> option<annotator-client>;
         local-storage: async func() -> option<local-storage-client>;
         clock: async func() -> option<clock-client>;
+        inference: async func() -> option<inference-client>;
     }
 
     /// How a granted capability may be used, as CEL (see `ezco:ezcap/types.scope`).
@@ -67,8 +239,8 @@ interface capabilities {
     /// For `handle-event` capabilities `when` is evaluated once per event, with
     /// the event bound (`request`, `response`, `content`, `connect`, `time`), to
     /// decide whether the plugin runs at all — the cheap pre-instantiation
-    /// filter. For provider capabilities (logger, annotator, local storage,
-    /// clock) `allow` is evaluated before every call on the resource, with
+    /// filter. For provider capabilities (logger, local storage, clock)
+    /// `allow` is evaluated before every call on the resource, with
     /// `call.method`, `call.args.*` (typed from this interface), `caller.plugin`
     /// and `state.*` bound; a refused call returns `denied(sentence)`.
     ///
@@ -76,6 +248,9 @@ interface capabilities {
     /// logger:        allow: "state.calls < 100"
     /// local-storage: allow: "call.args.key.startsWith('seen/')"
     /// ```
+    ///
+    /// For `inference` and `annotator`, served by icanhaz, `allow` is admitted
+    /// there, in the daemon's inference environment (see `inference-client`).
     ///
     /// Scopes are configured by the user and may be narrower than requested; a
     /// narrowing only ever appends clauses.
@@ -104,12 +279,15 @@ interface capabilities {
         handle-event(event-kind),
         /// A capability to log messages
         logger,
-        /// A capability to annotate content (extract and store features + metadata)
+        /// Labelling content under the user's rubric, served by icanhaz (see
+        /// `annotator-client`)
         annotator,
         /// A capability to store local key-value pairs
         local-storage,
         /// A capability to access the current system time (wasi:clocks)
         clock,
+        /// A model, served by icanhaz under a grant held there (see `inference-client`)
+        inference,
     }
 
     /// A capability requested by the plugin

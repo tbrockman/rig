@@ -84,6 +84,33 @@ func TestSplitKeepsTheLastValueOfARepeatedVariable(t *testing.T) {
 	}
 }
 
+// PluginNeeds is what an install refusal tells the operator, so it must
+// say what plugin/ builds: the WIT package the component targets, and the
+// algorithm byte that starts its public key (wasmsign2: 0x01 Ed25519, 0x02
+// SLH-DSA-SHA2-128s).
+func TestPluginNeedsIsWhatPluginBuilds(t *testing.T) {
+	world, err := os.ReadFile("../../plugin/wit/world.wit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, _ := strings.Cut(string(world), "\n")
+	pkg := strings.TrimSuffix(strings.TrimPrefix(first, "package "), ";")
+	if !strings.HasPrefix(PluginNeeds, pkg+",") {
+		t.Errorf("plugin/wit/world.wit is %q; PluginNeeds says %q", pkg, PluginNeeds)
+	}
+	key, err := os.ReadFile("../../plugin/key.public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(key) == 0 {
+		t.Fatal("plugin/key.public is empty")
+	}
+	algorithms := map[byte]string{0x01: "Ed25519", 0x02: "SLH-DSA-SHA2-128s"}
+	if !strings.HasSuffix(PluginNeeds, "signed with "+algorithms[key[0]]) {
+		t.Errorf("plugin/key.public is a %q key (0x%02x); PluginNeeds says %q", algorithms[key[0]], key[0], PluginNeeds)
+	}
+}
+
 func TestRulesJSONIsWhatThePluginReads(t *testing.T) {
 	rules := []Rule{{
 		Placeholder: "rig-0123456789abcdef0123456789abcdef", Value: "sk&<real>", Var: "K",
