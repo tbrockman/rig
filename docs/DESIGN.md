@@ -117,11 +117,12 @@ ends the plan if `verify` cannot honestly say PROVEN there: its control has to
 be dialed by the holder, which macOS may allow different destinations than
 the `rig` you type.
 
-**What the spike found** (`spike/vz`, throwaway). `verify` can be honest
-there, so the plan stands. With the filter on, both guests were PROVEN, and the
-macOS one again with its holder under launchd; with it off, the macOS guest was
-VIOLATED. With a VPN up that kept the host itself from the DNS control, the
-answer was INCONCLUSIVE, not a pass. The unfiltered Linux guest was not tried.
+**What the spike found** (thrown away once the backend stood). `verify` can
+be honest there, so the plan stands. With the filter on, both guests were
+PROVEN, and the macOS one again with its holder under launchd; with it off,
+the macOS guest was VIOLATED. With a VPN up that kept the host itself from
+the DNS control, the answer was INCONCLUSIVE, not a pass. The unfiltered
+Linux guest was not tried.
 Four things bear on the backend, the last three still to be settled (facts in
 DEV_NOTES):
 
