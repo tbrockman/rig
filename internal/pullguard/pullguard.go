@@ -24,11 +24,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// attr is in the user namespace, the one an unprivileged process may write.
+// attr is in the user namespace, the one an unprivileged process may write on
+// Linux. macOS has no namespaces and takes it as a plain name.
 const attr = "user.rig.pulled"
 
 // Conflict is one host path that pull would have destroyed.
@@ -113,7 +115,7 @@ func Write(hostPath string, mode fs.FileMode, modified time.Time, fill func(io.W
 	// permission, and git's objects, for one, are read-only. A filesystem
 	// without user xattrs leaves the file unmarked, which the next pull treats
 	// as a file rig did not write: stricter, not wrong.
-	_ = syscall.Setxattr(tmp.Name(), attr, []byte(hex.EncodeToString(h.Sum(nil))), 0)
+	_ = unix.Setxattr(tmp.Name(), attr, []byte(hex.EncodeToString(h.Sum(nil))), 0)
 	if err := tmp.Chmod(mode.Perm()); err != nil {
 		tmp.Close()
 		return err
@@ -155,7 +157,7 @@ func hashFile(p string) (string, error) {
 
 func readMark(p string) string {
 	buf := make([]byte, 128)
-	n, err := syscall.Getxattr(p, attr, buf)
+	n, err := unix.Getxattr(p, attr, buf)
 	if err != nil {
 		return ""
 	}

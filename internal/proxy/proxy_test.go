@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -139,7 +140,11 @@ func TestDescribeNeverPrintsAValue(t *testing.T) {
 // A guest's proxy follows from its name and its address: nothing is stored.
 func TestInstanceFollowsFromTheGuest(t *testing.T) {
 	i := InstanceFor("agent", "10.207.0.5")
-	if i.Name() != "rig-agent" || i.Unit() != "ez-witmproxy@rig-agent.service" {
+	unitName := "ez-witmproxy@rig-agent.service"
+	if runtime.GOOS == "darwin" {
+		unitName = "co.ez.witmproxy.rig-agent"
+	}
+	if i.Name() != "rig-agent" || i.Unit() != unitName {
 		t.Errorf("%q %q", i.Name(), i.Unit())
 	}
 	if i.ProxyPort() != 3105 || i.APIPort() != 3405 {
@@ -157,22 +162,84 @@ func TestInstanceFollowsFromTheGuest(t *testing.T) {
 	}
 	t.Setenv("XDG_STATE_HOME", "/tmp/state")
 	t.Setenv("XDG_CONFIG_HOME", "/tmp/config")
+	t.Setenv("HOME", "/home/me")
 	root, _ := i.Root()
 	ca, _ := i.CAFile()
 	unit, _ := i.UnitFile()
-	if root != "/tmp/state/witmproxy/instances/rig-agent" || ca != root+"/certs/ca.crt" || unit != "/tmp/config/systemd/user/ez-witmproxy@rig-agent.service" {
+	// witmproxy's own rule: XDG on Linux; ~/.witmproxy and a LaunchAgent on
+	// a Mac, whatever XDG says.
+	wantRoot, wantUnit := "/tmp/state/witmproxy/instances/rig-agent", "/tmp/config/systemd/user/ez-witmproxy@rig-agent.service"
+	if runtime.GOOS == "darwin" {
+		wantRoot, wantUnit = "/home/me/.witmproxy/instances/rig-agent", "/home/me/Library/LaunchAgents/co.ez.witmproxy.rig-agent.plist"
+	}
+	if root != wantRoot || ca != root+"/certs/ca.crt" || unit != wantUnit {
 		t.Errorf("%q %q %q", root, ca, unit)
+	}
+}
+
+// On a Mac every guest has the same address, so its proxy's port is the
+// record's; the proxy listens on loopback, where the holder dials it, and the
+// guest names its gateway.
+func TestAMacGuestsProxyIsItsRecordedPort(t *testing.T) {
+	i := MacInstanceFor("agent", 3107, "192.168.127.1")
+	if i.ProxyPort() != 3107 || i.APIPort() != 3407 {
+		t.Errorf("ports %d %d", i.ProxyPort(), i.APIPort())
+	}
+	if i.ProxyBind() != "127.0.0.1:3107" || i.APIBind() != "127.0.0.1:3407" || i.ProxyURL() != "http://192.168.127.1:3107" {
+		t.Errorf("%q %q %q", i.ProxyBind(), i.APIBind(), i.ProxyURL())
+	}
+	// What its policy permits is the holder's loopback, not the guest's
+	// address, which every Mac guest shares.
+	if i.IP != "127.0.0.1" {
+		t.Errorf("source %q", i.IP)
+	}
+	pol := PolicyTOML(i.IP, []Rule{{Endpoints: []manifest.Endpoint{{Host: "api.example.com"}}}}, "")
+	if !strings.Contains(pol, `src = ["ip:127.0.0.1"]`) || strings.Contains(pol, "192.168.127") {
+		t.Errorf("policy:\n%s", pol)
+	}
+	p, err := AllocatePort(map[int]bool{3102: true, 3103: true, 3105: true})
+	if err != nil || p != 3104 {
+		t.Errorf("allocated %d, %v", p, err)
+	}
+	all := map[int]bool{}
+	for p := 3102; p <= 3354; p++ {
+		all[p] = true
+	}
+	if _, err := AllocatePort(all); err == nil {
+		t.Error("a port was allocated with every one taken")
+	}
+}
+
+// A job's own state is the line one tab in; a nested section's is deeper.
+func TestLaunchdRunningReadsTheJobsOwnState(t *testing.T) {
+	running := "co.ez.witmproxy.rig-a = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}\n"
+	waiting := "co.ez.witmproxy.rig-a = {\n\tstate = not running\n\tendpoints = {\n\t\tstate = running\n\t}\n\tjob state = running\n}\n"
+	if !launchdRunning(running) || launchdRunning(waiting) {
+		t.Errorf("running %v, waiting %v", launchdRunning(running), launchdRunning(waiting))
+	}
+}
+
+// A Mac guest's proxy needs no NIC: the bundle is the whole of its setup.
+func TestTheMacGuestSetupIsTheBundleAlone(t *testing.T) {
+	setup, mac := GuestSetup("10.207.0.5"), GuestBundleSetup()
+	if !strings.HasSuffix(setup, strings.TrimPrefix(mac, "set -e\n")) || strings.Contains(mac, "ip ") || !strings.Contains(setup, "ip addr replace 10.207.0.5/24 dev proxy0") {
+		t.Errorf("linux:\n%s\nmac:\n%s", setup, mac)
 	}
 }
 
 func TestInstalledVMsReadsTheStateDirectory(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("HOME", state)
 	if got := InstalledVMs(); len(got) != 0 {
 		t.Errorf("nothing installed, got %v", got)
 	}
+	app := state + "/witmproxy"
+	if runtime.GOOS != "linux" {
+		app = state + "/.witmproxy"
+	}
 	for _, d := range []string{"rig-b", "rig-a", "agent-1"} {
-		mustMkdir(t, state+"/witmproxy/instances/"+d)
+		mustMkdir(t, app+"/instances/"+d)
 	}
 	if got := InstalledVMs(); strings.Join(got, ",") != "a,b" {
 		t.Errorf("got %v", got)

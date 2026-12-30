@@ -14,12 +14,30 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/tbrockman/rig/internal/incus"
+	"github.com/tbrockman/rig/internal/backend"
 )
 
 // GuestPath is on tmpfs, so credentials never reach the instance's disk or its
 // Incus config, and they vanish when the VM stops. rig start re-injects them.
 const GuestPath = "/run/rig/env"
+
+// MacOSGuestPath is a macOS guest's: it has no /run, and nothing there is a
+// tmpfs until MacOSTmpfs mounts one.
+const MacOSGuestPath = "/var/run/rig/env"
+
+// MacOSTmpfs is run in a macOS guest before its credentials are written: a
+// tmpfs at their directory, mounted unless one is, and then proven to be
+// one, so a mount that failed leaves them unwritten rather than on the disk.
+// A megabyte: an env file is a few lines.
+func MacOSTmpfs() string { return tmpfsAt("/private" + path.Dir(MacOSGuestPath)) }
+
+func tmpfsAt(dir string) string {
+	return fmt.Sprintf(`set -e
+mkdir -p %[1]s
+mount | grep -qF ' on %[1]s (tmpfs' || mount_tmpfs -s 1m %[1]s
+mount | grep -qF ' on %[1]s (tmpfs' || { echo "%[1]s is not a tmpfs"; exit 1; }
+chmod 700 %[1]s`, dir)
+}
 
 // InstanceKey holds the *path* to the env file on the instance, never the
 // secret itself.
@@ -123,18 +141,24 @@ func Prepare(file string) ([]byte, error) {
 
 // Write puts env file content into the guest at GuestPath, root-owned and
 // 0600, and returns how many variables it defines.
-func Write(c *incus.Client, instance string, content []byte) (int, error) {
-	if err := c.Mkdir(instance, path.Dir(GuestPath), 0o700); err != nil {
+func Write(c backend.Files, instance string, content []byte) (int, error) {
+	return WriteAt(c, instance, GuestPath, content)
+}
+
+// WriteAt is Write to another guest's path, whose directory is a tmpfs
+// already (MacOSGuestPath, after MacOSTmpfs).
+func WriteAt(c backend.Files, instance, guestPath string, content []byte) (int, error) {
+	if err := c.Mkdir(instance, path.Dir(guestPath), 0o700); err != nil {
 		return 0, err
 	}
-	if err := c.WriteFile(instance, GuestPath, content, 0o600); err != nil {
+	if err := c.WriteFile(instance, guestPath, content, 0o600); err != nil {
 		return 0, err
 	}
 	return CountIn(content), nil
 }
 
 // Inject pushes the file into the guest at GuestPath, as it is.
-func Inject(c *incus.Client, instance, file string) (int, error) {
+func Inject(c backend.Files, instance, file string) (int, error) {
 	content, err := Prepare(file)
 	if err != nil {
 		return 0, err

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -178,7 +179,11 @@ func TestGroupFallsBackToTheDeviceAlone(t *testing.T) {
 // Which nodes count as "holding the device" is per device: its DRM nodes by
 // PCI path, and the /dev/nvidia* family only when the recipe is NVIDIA's.
 func TestDevNodesFollowByPathAndTheNvidiaFamily(t *testing.T) {
-	root := t.TempDir()
+	// Resolved, as DevNodes resolves: macOS's temporary directory is a symlink.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	old := devRoot
 	devRoot = root
 	t.Cleanup(func() { devRoot = old })
@@ -271,6 +276,9 @@ func TestBackNeedsAHostDriverAndTheSignOfLife(t *testing.T) {
 // holding a PID. script runs under sh when set, else the process is a sleep.
 func holding(t *testing.T, node, script string) (*exec.Cmd, <-chan error) {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("what holds a device is read from /proc")
+	}
 	cmd := exec.Command("sleep", "60")
 	if script != "" {
 		cmd = exec.Command("sh", "-c", script)

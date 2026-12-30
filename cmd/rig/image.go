@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -33,13 +35,13 @@ func (a *app) imageCmd() *cobra.Command {
 		GroupID: "vm",
 		Short:   "Build and list guest images",
 	}
-	cmd.AddCommand(a.imageBuildCmd(), a.imageListCmd())
+	cmd.AddCommand(a.imageBuildCmd(), a.imageListCmd(), a.imageImportCmd(), a.imageRmCmd())
 	return cmd
 }
 
 func (a *app) imageBuildCmd() *cobra.Command {
-	var flake, attr, alias string
-	var keepPrevious bool
+	var flake, attr, alias, ipsw, disk string
+	var keepPrevious, macOS bool
 
 	cmd := &cobra.Command{
 		Use:   "build",
@@ -49,9 +51,22 @@ func (a *app) imageBuildCmd() *cobra.Command {
 			"from the same flake produces the same image — and rebuilding when\n" +
 			"nothing changed does nothing.\n\n" +
 			"The alias is retargeted only after the import succeeds, so a failed\n" +
-			"build never leaves this host without a base image.",
+			"build never leaves this host without a base image.\n\n" +
+			"On a Mac, --macos makes a macOS guest's image instead: Apple's restore\n" +
+			"image (the newest this Mac runs, fetched once, or --ipsw) installed onto\n" +
+			"a new disk, Setup Assistant marked done, and rig's agent started at boot.\n" +
+			"It has no user account; rig exec runs as root.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if macOS {
+				if !cmd.Flags().Changed("alias") {
+					alias = macOSImage
+				}
+				return a.vzBuildMacOS(ipsw, alias, disk, keepPrevious)
+			}
+			if cmd.Flags().Changed("ipsw") {
+				return errors.New("--ipsw is for --macos")
+			}
 			// RIG_FLAKE counts as naming it: the operator set it deliberately,
 			// and envOr has already folded it into the default.
 			named := cmd.Flags().Changed("flake") || os.Getenv("RIG_FLAKE") != ""
@@ -76,13 +91,30 @@ func (a *app) imageBuildCmd() *cobra.Command {
 	f.StringVar(&attr, "attr", envOr("RIG_FLAKE_ATTR", "guest"), "nixosConfigurations attribute to build")
 	f.StringVar(&alias, "alias", envOr("RIG_IMAGE", defaultImage), "alias to point at the result")
 	f.BoolVar(&keepPrevious, "keep-previous", false, "keep the image the alias pointed at before (each is gigabytes)")
+	f.BoolVar(&macOS, "macos", false, "a macOS guest's image, installed from Apple's restore image (a Mac with Apple silicon); alias "+macOSImage+" unless --alias")
+	f.StringVar(&ipsw, "ipsw", "", "with --macos: the restore image to install (default: the newest this Mac runs, fetched into rig's cache)")
+	f.StringVar(&disk, "disk", "64GiB", "with --macos: the disk's size, sparse, and so every VM's made from it (at least 40GiB)")
 	return cmd
+}
+
+// buildAttr is the installable prefix for a guest that runs on this host: a
+// guest has its host's architecture. mkGuest's result is the x86_64 system
+// with the ARM one beside it, so x86_64 needs no suffix and a flake written
+// without mkGuest still builds there.
+func buildAttr(ref, attr, goarch string) string {
+	if goarch == "arm64" {
+		attr += ".aarch64-linux"
+	}
+	return fmt.Sprintf("%s#nixosConfigurations.%s.config.system.build.", ref, attr)
 }
 
 // buildImage builds nixosConfigurations.<attr> of a flake, imports the result
 // and points alias at it. Shared by `rig image build` and a manifest's
 // `flake:`, so the two cannot drift apart in what they stamp on an image.
 func (a *app) buildImage(flake string, named bool, attr, alias string, keepPrevious bool) error {
+	if a.onMac() {
+		return a.vzBuildImage(flake, named, attr, alias, keepPrevious)
+	}
 	// A development build's project flakes take their base from the copy
 	// under the cache directory (rig init). It is derived from this binary
 	// and nothing else, so it is rewritten before every build: a `make` at
@@ -95,7 +127,7 @@ func (a *app) buildImage(flake string, named bool, attr, alias string, keepPrevi
 	if err != nil {
 		return err
 	}
-	base := fmt.Sprintf("%s#nixosConfigurations.%s.config.system.build.", ref, attr)
+	base := buildAttr(ref, attr, runtime.GOARCH)
 
 	note("building the disk (slow the first time)")
 	diskPath, err := nixBuild(base + "qemuImage")
@@ -183,6 +215,9 @@ func (a *app) imageListCmd() *cobra.Command {
 		Short: "Images on this host, and which flake built them",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
+			if a.onMac() {
+				return a.vzImageList()
+			}
 			images, err := a.c.Images()
 			if err != nil {
 				return err

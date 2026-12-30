@@ -101,6 +101,9 @@ func (r *Runner) guestDNS(ip string) (Reach, string) {
 }
 
 func (r *Runner) probeGuest(m Mechanism, ip string, port int) (Reach, string) {
+	if r.Probe != nil {
+		return r.Probe(m, ip, port)
+	}
 	switch m {
 	case TCP:
 		return r.guestTCP(ip, port)

@@ -22,8 +22,9 @@ import (
 	"github.com/tbrockman/rig/internal/agent"
 )
 
-// Store is one VM's directory: $XDG_CONFIG_HOME/rig/agent/<vm>, else
-// ~/.config/rig/agent/<vm>.
+// Store is one VM's directory: rig/agent/<vm> under the user's configuration
+// directory, which is $XDG_CONFIG_HOME, else ~/.config, on Linux and
+// ~/Library/Application Support on macOS.
 type Store struct{ Dir string }
 
 // For is the store for vm.

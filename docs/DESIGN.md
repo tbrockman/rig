@@ -1,8 +1,143 @@
 # Design notes
 
 Decisions and why, what was learned proving them, and what is still weak.
-Written 2026-08-23; last updated 2026-10-30. `README.md` says what this is;
+Written 2026-08-23; last updated 2026-12-30. `README.md` says what this is;
 `docs/DEV_NOTES.md` has the facts the code depends on.
+
+## 2026-12-30: the Mac backend, built
+
+A NixOS guest and a macOS guest were made, run and PROVEN on one Mac through
+the verbs, manifests and `rig verify` an Incus host has. `internal/backend` is
+the interface, drawn from both: Incus implements it as before, `internal/vz`
+the Mac's. What was chosen, and why:
+
+- **A holder per VM, under launchd.** A framework VM lives in the process that
+  made it, and `rig` exits, so `rig start` loads a launchd job running `rig
+  vz-hold <vm>`, which holds the VM and answers a control socket. launchd,
+  not a forked daemon: the holder outlives the terminal, `launchctl` shows
+  it, and macOS asks about rig, not the terminal, for its privacy settings.
+  The record (config and devices, as Incus keeps them) is a file beside the
+  disk, so the later verbs work from it as they do from Incus.
+- **rig's own network, not the framework's NAT**, which would put the guest
+  on vmnet's subnet with a route to this Mac and the LAN and nothing to judge
+  it. The VM's one NIC ends in a gvisor stack in the holder; each dial is
+  judged there and made with this Mac's sockets, and each refusal recorded,
+  so `verify` can tell the filter's block from a broken probe.
+- **DNS relayed, not resolved.** The gateway sends queries as they are to the
+  nameservers in `/etc/resolv.conf`: the network's DNS, not this Mac's
+  `/etc/hosts` or Bonjour. A guest still learns names a LAN or VPN resolver
+  gives out, as an Incus guest does from its bridge: names, not routes.
+- **rig-guestd, from a share.** The guest's agent is rig's own, on vsock,
+  embedded in rig for both systems and put on a read-only share at every
+  start, so it is always the build of the rig that started the VM; an image
+  carries only what runs it at boot. Its name and volumes come in the answer
+  to its heartbeat, not a file: a macOS guest runs a program from the share
+  but cannot read a file there (it takes the share for a network volume,
+  which no one is there to allow).
+- **Ports and forwards are the holder's listeners.** A published port binds
+  this Mac's default-route address and goes through the netstack and the
+  guest's firewall, as on Incus; a forward binds 127.0.0.1 and goes through
+  rig-guestd. Both carry a half-close, so a client that ends its request and
+  waits hears the answer; over vsock it is a frame, because the host's end of
+  the framework's connection cannot shut down only its sending side.
+- **Images.** A NixOS image is the flake's `vz` system, built on a Linux
+  builder, or imported. A macOS image is Apple's restore image installed onto
+  a sparse disk and prepared offline: Setup Assistant marked done, and a
+  LaunchDaemon that runs rig-guestd from the share. No root: the Data volume
+  is mounted with ownership ignored, and the new files are given to root in
+  the inodes of the unmounted disk. Lima's method and code (`internal/vz/apfs`,
+  vendored: depending on Lima moved five of rig's own dependencies).
+- **macOS guests' limits.** The disk is the image's size (macOS does not grow
+  its container into a bigger disk); two run at most, refused before the
+  framework refuses a third mid-boot; and no volumes or `rig agent`, refused
+  before anything is made: no ext4, no systemd. `env_file` goes to
+  `/var/run/rig/env`, on a tmpfs rig mounts and proves one before writing
+  (there is no `/run`). It was first refused for want of a tmpfs, wrongly:
+  macOS has had `mount_tmpfs` since 11 (corrected the same day).
+- **A macOS guest's stop is its own.** It takes the framework's stop request
+  as a press of its power button and shuts nothing down, so every stop
+  pulled the plug at the timeout; the holder now also asks rig-guestd for
+  `shutdown -h now`, which takes five seconds.
+- **verify** makes its probes through rig-guestd, since a macOS guest has no
+  GNU `timeout` and a bash from 2007, and its other checks in each system's
+  commands. A block counts only with the holder's refusal on record. The
+  host's addresses are probed on a port verify listens on, since a Mac seldom
+  runs sshd, and a LAN peer that macOS's Local Network setting keeps from the
+  holder itself is advisory, the setting named.
+- **Signing.** The framework runs nothing without its entitlement, so `make`
+  signs rig, ad hoc or as `RIG_SIGN`, and `rig start` checks before anything
+  moves. NixOS's 4 KiB-page kernel stays: no crash recurred.
+- **Proxied credentials, by relay.** Linux's proxy NIC has no counterpart
+  and needs none: every packet of the guest's already passes its holder, so
+  the holder relays one port of the gateway, the guest's proxy's, to that
+  guest's witmproxy on loopback, dialing it before it accepts the guest's
+  connection, so a stopped proxy is a refusal in the guest. Every Mac guest
+  has the same address, so the port is recorded at apply
+  (`user.rig.proxy.port`, the lowest free in Linux's range) rather than
+  following from it. The proxy is witmproxy's own LaunchAgent, made by the
+  same `witm service install --user`, and its policy permits 127.0.0.1, where
+  the holder dials from (added the same day).
+
+Corrected since the spike: the framework restarts a rebooting guest in place,
+after a panic too, so the VM stays Running; "a panic is not reported" was a
+reboot not looking like one. The holder counts reboots from rig-guestd's boot
+id, and records who stopped a VM; `rig doctor` shows both.
+
+Weak: nothing runs a Mac's VMs under test, so the proof is `rig verify`
+against live guests on one Mac. `rig agent` was not run in a NixOS guest on a
+Mac. No verb removes a volume left behind (it is a file under the store).
+Importing fingerprints the whole disk: a minute for 60 GiB of macOS. And a
+guest's proxy cannot tell it from any other process on the Mac, since all of
+them reach it from 127.0.0.1: a stand-in leaked from the guest works from the
+Mac too, for any local user, where on Linux only the guest's pinned address
+may use it. Closing that needs witmproxy to listen where only the holder can
+connect, such as a unix socket in the instance's 0700 directory.
+
+## 2026-12-28: macOS hosts, and macOS guests (decided; built 2026-12-30)
+
+rig is to run on macOS as well as Linux, with macOS guests as well as Linux
+ones, and other hosts later. No existing tool replaces it: those with good
+egress control (Docker Sandboxes, Clawk, Matchlock, microsandbox) document
+Linux guests only, and those with macOS guests (Lima, Lume, Tart) do not
+enforce what `rig verify` proves. Incus stays the Linux host's backend. The
+macOS one is rig's own, on Virtualization.framework: one holder process per
+VM, whose NIC ends in a userspace network stack where the isolation is judged
+on every dial. Not Lima, whose driver always attaches its own unfiltered NIC.
+
+The backend interface waits for a spike, so that it is drawn from two
+implementations rather than guessed from one. The spike boots a Linux and a
+macOS guest, because the second is a requirement and the less certain, and
+ends the plan if `verify` cannot honestly say PROVEN there: its control has to
+be dialed by the holder, which macOS may allow different destinations than
+the `rig` you type.
+
+**What the spike found** (`spike/vz`, throwaway). `verify` can be honest
+there, so the plan stands. With the filter on, both guests were PROVEN, and the
+macOS one again with its holder under launchd; with it off, the macOS guest was
+VIOLATED. With a VPN up that kept the host itself from the DNS control, the
+answer was INCONCLUSIVE, not a pass. The unfiltered Linux guest was not tried.
+Four things bear on the backend, the last three still to be settled (facts in
+DEV_NOTES):
+
+- Linux guests crashed twice, cause unconfirmed. The arm64 image keeps NixOS's
+  stock 4 KiB-page kernel: 16 KiB pages are the suspected cure, but a paired
+  run under memory pressure crashed neither, and they would mean compiling a
+  kernel and breaking software that assumes 4 KiB. Revisit if crashes recur.
+- The holder needs a stable signing identity, or macOS asks about the local
+  network again after a rebuild. (`RIG_SIGN`.)
+- The stack's DNS server answers with the host's resolver, so a guest can look
+  up names only the host should know. It needs a resolver of its own. (Now
+  relayed as packets: see 2026-12-30.)
+- The framework does not report a guest kernel panic, so the holder has to
+  bound every wait on the guest and watch for one. (Wrong: it reboots the
+  guest in place; see 2026-12-30.)
+
+Done so far: rig builds and its unit tests pass on macOS, where it can do
+nothing yet without an Incus to talk to, and `mkGuest` carries an
+aarch64-linux system beside the x86_64 one. `rig image build` picks by the
+host, so a guest flake is unchanged. Tests of `/proc` and of the scripts a
+Linux guest runs are skipped on macOS; the scripts are what a macOS guest
+will need written again.
 
 ## 2026-10-30: the lead, and only the lead
 

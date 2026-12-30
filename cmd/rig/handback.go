@@ -169,7 +169,7 @@ func (a *app) watchHandback(ctx context.Context, name string) error {
 	if !awaitStop(ctx, a.c, name, 2*time.Second) {
 		return nil
 	}
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return err
 	}

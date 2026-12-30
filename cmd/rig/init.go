@@ -56,6 +56,9 @@ func (a *app) initCmd() *cobra.Command {
 			if image != "" && len(mods) > 0 {
 				return errors.New("--with adds modules to guest/flake.nix, which --image leaves out; choose one")
 			}
+			if a.onMac() && mods["nvidia"] {
+				return errors.New("--with nvidia (and desktop, which takes the card): a Mac passes no card to a VM")
+			}
 			if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 && !force {
 				return fmt.Errorf("%s is not empty; refusing to write over it (--force writes anyway)", dir)
 			}
@@ -77,10 +80,13 @@ func (a *app) initCmd() *cobra.Command {
 			// the way `kind: gpu` without an address finds it, and granted only
 			// when nvidia was asked for.
 			name := projectName(dir)
-			pci, err := devices.DiscoverPCI(a.c, a.cfg)
-			id := hostdev.IDs(pci)
-			if err != nil {
-				pci, id = examplePCI, exampleID
+			pci, id, err := examplePCI, exampleID, error(nil)
+			if !a.onMac() {
+				pci, err = devices.DiscoverPCI(a.c, a.cfg)
+				id = hostdev.IDs(pci)
+				if err != nil {
+					pci, id = examplePCI, exampleID
+				}
 			}
 			mf := filepath.Join(dir, manifest.DefaultFile)
 			b, err := os.ReadFile(mf)
@@ -109,6 +115,9 @@ func (a *app) initCmd() *cobra.Command {
 			}
 			if image != "" {
 				text = useImage(text, image)
+			}
+			if a.onMac() {
+				text = forMac(text)
 			}
 			if _, err := manifest.Parse([]byte(text)); err != nil {
 				return fmt.Errorf("the rig.yaml init wrote does not parse; this is a bug in rig: %w", err)
@@ -275,6 +284,34 @@ func projectName(dir string) string {
 		return "myproj"
 	}
 	return name
+}
+
+// forMac leaves out of the template what a Mac does not give a VM: host
+// devices, pinned CPUs and input. Its ports go through the holder, not an
+// ACL.
+func forMac(text string) string {
+	var out []string
+	inHost := false
+	for _, l := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(l)
+		switch {
+		case strings.HasPrefix(l, "# Devices on THIS host"):
+			inHost = true
+		case inHost && strings.HasPrefix(l, "guest:"):
+			inHost = false
+		}
+		switch {
+		case inHost, strings.HasPrefix(t, "# devices:"), strings.HasPrefix(t, "# input:"):
+			continue
+		case strings.HasPrefix(t, "cpus:"):
+			l, _, _ = strings.Cut(l, " #")
+			l = strings.TrimRight(l, " ")
+		case strings.HasPrefix(t, "# ports:"):
+			l = strings.Replace(l, "published on the network through the ACL", "published on this Mac's address by its holder", 1)
+		}
+		out = append(out, l)
+	}
+	return strings.Join(out, "\n")
 }
 
 // The card rig.yaml shows when this host has none to show: made up, so

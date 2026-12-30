@@ -12,64 +12,6 @@ import (
 	"strings"
 )
 
-// Device is Incus's untyped string map. Keys are things like "type", "pci",
-// "security.acls".
-type Device map[string]string
-
-func (d Device) Type() string { return d["type"] }
-
-type Instance struct {
-	Name            string            `json:"name"`
-	Status          string            `json:"status"`
-	Architecture    string            `json:"architecture"`
-	Description     string            `json:"description"`
-	Ephemeral       bool              `json:"ephemeral"`
-	Config          map[string]string `json:"config"`
-	Devices         map[string]Device `json:"devices"`
-	ExpandedDevices map[string]Device `json:"expanded_devices"`
-	Profiles        []string          `json:"profiles"`
-}
-
-func (i *Instance) Running() bool { return i.Status == "Running" }
-func (i *Instance) Stopped() bool { return i.Status == "Stopped" }
-
-// GPUDevices returns GPU devices defined on the instance itself, not inherited.
-func (i *Instance) GPUDevices() map[string]Device {
-	out := map[string]Device{}
-	for name, d := range i.Devices {
-		if d.Type() == "gpu" {
-			out[name] = d
-		}
-	}
-	return out
-}
-
-// PassthroughDevices returns the host devices configured on the instance
-// itself: GPUs, other PCI functions, and USB devices. Not inherited ones — a
-// passthrough device in a profile is a misconfiguration reported separately.
-func (i *Instance) PassthroughDevices() map[string]Device {
-	out := map[string]Device{}
-	for name, d := range i.Devices {
-		switch d.Type() {
-		case "gpu", "pci", "usb":
-			out[name] = d
-		}
-	}
-	return out
-}
-
-// NICs returns the instance's effective NICs. Expanded, because the isolation
-// ACL is meant to come from a profile.
-func (i *Instance) NICs() map[string]Device {
-	out := map[string]Device{}
-	for name, d := range i.ExpandedDevices {
-		if d.Type() == "nic" {
-			out[name] = d
-		}
-	}
-	return out
-}
-
 type Profile struct {
 	Name        string            `json:"name"`
 	Description string            `json:"description"`

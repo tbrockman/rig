@@ -84,7 +84,7 @@ func (a *app) hostCmd() *cobra.Command {
 	// "unknown", never "nobody": a VM's QEMU keeps running while the daemon is
 	// down or restarting, and taking its card from under it can hang the host.
 	held := func(addr string, force bool) error {
-		instances, err := a.c.Instances()
+		instances, err := a.b.Instances()
 		if err != nil && force {
 			note("WARNING: could not ask Incus whether a VM holds %s (%v); going ahead, as --force says", addr, err)
 			return nil
@@ -274,7 +274,7 @@ func (a *app) hostCmd() *cobra.Command {
 // Separate from `rig status` because this is the host's view of one question,
 // not the fleet's view of everything.
 func (a *app) printHolders() error {
-	instances, err := a.c.Instances()
+	instances, err := a.b.Instances()
 	if err != nil {
 		fmt.Println("instances: (incus unreachable)")
 		return nil

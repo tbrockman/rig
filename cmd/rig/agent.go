@@ -20,20 +20,21 @@ import (
 	"github.com/tbrockman/rig/internal/creds"
 	"github.com/tbrockman/rig/internal/incus"
 	"github.com/tbrockman/rig/internal/manifest"
+	"github.com/tbrockman/rig/internal/vz"
 )
 
 // exec runs a short control command in the guest. Bounded: everything the agent
 // verbs ask for is a status read or a unit action, and a hang here would be an
 // operator command that never returns.
 func (a *app) exec(name, command string) (string, error) {
-	return a.c.Exec(name, command, incus.ExecOpts{Timeout: 60 * time.Second})
+	return a.b.Exec(name, command, incus.ExecOpts{Timeout: 60 * time.Second})
 }
 
 // harnessOf is the instance and the harness it recorded. Every agent verb that
 // talks to the agent, rather than to the unit, starts here: which binary,
 // which event format and which credentials are the harness's to say.
 func (a *app) harnessOf(name string) (*incus.Instance, agent.Harness, error) {
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,7 +99,7 @@ func (a *app) agentInstallCmd() *cobra.Command {
 				return nil
 			}
 			note("installing %s into %s (a download; this takes a while)", h.Binary(), name)
-			if _, err := a.c.Exec(name, h.InstallHint(), incus.ExecOpts{
+			if _, err := a.b.Exec(name, h.InstallHint(), incus.ExecOpts{
 				Streaming: true, Timeout: 30 * time.Minute,
 			}); err != nil {
 				return fmt.Errorf("install failed in %s: %w", name, err)
@@ -147,6 +148,9 @@ func (a *app) agentStartCmd() *cobra.Command {
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
+			if a.vmOS(name) == vz.OSMacOS {
+				return fmt.Errorf("%s is a macOS guest; %s", name, noMacOSAgent)
+			}
 			if err := a.requireInstance(name); err != nil {
 				return err
 			}
@@ -244,7 +248,7 @@ func (a *app) agentStartCmd() *cobra.Command {
 				if session, err = agent.NewSessionID(); err != nil {
 					return err
 				}
-				if err := a.c.SetConfigKey(name, agent.SessionKey, session); err != nil {
+				if err := a.b.SetConfigKey(name, agent.SessionKey, session); err != nil {
 					return err
 				}
 			}
@@ -261,7 +265,7 @@ func (a *app) agentStartCmd() *cobra.Command {
 				path string
 				mode os.FileMode
 			}{{agent.Dir, 0o700}, {agent.GuestBinDir, 0o755}, {agent.InboxDir, 0o700}} {
-				if err := a.c.Mkdir(name, dir.path, dir.mode); err != nil {
+				if err := a.b.Mkdir(name, dir.path, dir.mode); err != nil {
 					return err
 				}
 			}
@@ -325,7 +329,7 @@ func (a *app) agentStartCmd() *cobra.Command {
 					record[f.Key] = sha256Hex(pub)
 				}
 			}
-			if err := a.c.SetConfigKeys(name, record); err != nil {
+			if err := a.b.SetConfigKeys(name, record); err != nil {
 				return err
 			}
 
@@ -493,7 +497,7 @@ func (a *app) agentStatusCmd() *cobra.Command {
 				return err
 			}
 			get := func(p string) string {
-				b, err := a.c.Pull(name, p)
+				b, err := a.b.Pull(name, p)
 				if err != nil {
 					return ""
 				}

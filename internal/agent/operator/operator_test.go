@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -14,8 +15,13 @@ import (
 
 func TestTheStoreIsUnderTheUserConfigDir(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "/home/me/.config")
+	t.Setenv("HOME", "/Users/me") // macOS has no XDG_CONFIG_HOME
+	want := "/home/me/.config/rig/agent/myproj"
+	if runtime.GOOS == "darwin" {
+		want = "/Users/me/Library/Application Support/rig/agent/myproj"
+	}
 	s, err := For("myproj")
-	if err != nil || s.Dir != "/home/me/.config/rig/agent/myproj" {
+	if err != nil || s.Dir != want {
 		t.Errorf("got %q, %v", s.Dir, err)
 	}
 }

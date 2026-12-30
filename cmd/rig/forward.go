@@ -80,9 +80,26 @@ func (a *app) forwardCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			inst, _, err := a.c.Instance(name)
+			inst, _, err := a.b.Instance(name)
 			if err != nil {
 				return err
+			}
+			if a.onMac() {
+				if len(ports) == 0 && !stopIt {
+					if ports, err = recordedForwards(inst); err != nil {
+						return err
+					}
+					if len(ports) == 0 {
+						return fmt.Errorf("no port given, and %s's manifest names none under guest.forwards", name)
+					}
+				}
+				if !inst.Running() {
+					return fmt.Errorf("%s is %s; a tunnel needs a running guest", name, strings.ToLower(inst.Status))
+				}
+				if hostPort != 0 && len(ports) != 1 {
+					return fmt.Errorf("--host-port renames one port; %d were given", len(ports))
+				}
+				return a.vzForward(name, ports, hostPort, toGuest, stopIt, background)
 			}
 			if stopIt && len(ports) == 0 {
 				if !forwardActive(name) {

@@ -37,6 +37,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/tbrockman/rig/internal/vsock"
 )
 
 // Port and Magic are shared with base/rig-input: the vsock port the guest
@@ -186,7 +188,7 @@ func Record(typ, code uint16, value int32) []byte {
 // dial connects to the guest's listener, non-blocking so writes can carry a
 // deadline: a guest that stops reading must not hold the host's keyboard.
 func dial(cid uint32) (*os.File, error) {
-	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	fd, err := vsock.Socket()
 	if err != nil {
 		return nil, err
 	}

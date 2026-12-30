@@ -72,7 +72,7 @@ func (a *app) pushCmd() *cobra.Command {
 				target = path.Join("/work", filepath.Base(abs))
 			} else if !st.IsDir() {
 				// cp's rule: a file sent to a directory lands inside it.
-				if info, err := a.c.Stat(name, target); err == nil && info.Type == "directory" {
+				if info, err := a.b.Stat(name, target); err == nil && info.Type == "directory" {
 					target = path.Join(target, filepath.Base(src))
 				}
 			}
@@ -80,7 +80,7 @@ func (a *app) pushCmd() *cobra.Command {
 			// inside the instance, so a clobbered guest file may have been the
 			// only copy.
 			if !force {
-				conflicts, err := pushguard.Check(a.c, name, src, target)
+				conflicts, err := pushguard.Check(a.b, name, src, target)
 				if err != nil {
 					return err
 				}
@@ -91,9 +91,9 @@ func (a *app) pushCmd() *cobra.Command {
 
 			n := 1
 			if st.IsDir() {
-				n, err = a.c.PushDir(name, src, target)
+				n, err = a.b.PushDir(name, src, target)
 			} else {
-				err = a.c.PushFile(name, src, target, st.Mode().Perm())
+				err = a.b.PushFile(name, src, target, st.Mode().Perm())
 			}
 			if err != nil {
 				return err
@@ -105,7 +105,7 @@ func (a *app) pushCmd() *cobra.Command {
 			// will refuse rather than clobber and that needs explaining.
 			contents, readErr := pushguard.ReadAll(src)
 			if readErr == nil {
-				readErr = pushguard.Record(a.c, name, src, target, contents)
+				readErr = pushguard.Record(a.b, name, src, target, contents)
 			}
 			if readErr != nil {
 				note("WARNING: pushed, but could not record what was written: %v", readErr)
@@ -153,7 +153,7 @@ func (a *app) pullCmd() *cobra.Command {
 			if err := a.requireInstance(name); err != nil {
 				return err
 			}
-			info, err := a.c.Stat(name, src)
+			info, err := a.b.Stat(name, src)
 			if err != nil {
 				return err
 			}
@@ -163,7 +163,7 @@ func (a *app) pullCmd() *cobra.Command {
 			switch info.Type {
 			case "file":
 				if dst == "" || dst == "-" {
-					_, err := a.c.PullTo(name, src, os.Stdout)
+					_, err := a.b.PullTo(name, src, os.Stdout)
 					return err
 				}
 				if st, err := os.Stat(dst); err == nil && st.IsDir() {
@@ -179,7 +179,7 @@ func (a *app) pullCmd() *cobra.Command {
 				case dst == "":
 					dst = path.Base(src)
 				}
-				tree, err := a.c.Tree(name, src)
+				tree, err := a.b.Tree(name, src)
 				if err != nil {
 					return err
 				}
@@ -224,7 +224,7 @@ func (a *app) pull(name, guestRoot, hostRoot string, entries []incus.GuestEntry,
 				continue
 			}
 			c, err := pullguard.Check(hp, func(w io.Writer) error {
-				_, err := a.c.PullTo(name, gp, w)
+				_, err := a.b.PullTo(name, gp, w)
 				return err
 			})
 			if err != nil {
@@ -252,7 +252,7 @@ func (a *app) pull(name, guestRoot, hostRoot string, entries []incus.GuestEntry,
 			}
 		case "file":
 			err := pullguard.Write(hp, e.Mode, e.Modified, func(w io.Writer) error {
-				_, err := a.c.PullTo(name, gp, w)
+				_, err := a.b.PullTo(name, gp, w)
 				return err
 			})
 			if err != nil {

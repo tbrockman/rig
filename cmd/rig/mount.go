@@ -24,25 +24,6 @@ import (
 // wraps it for the two things that are not obvious: sshfs is required and is
 // usually not installed, and git refuses a tree whose files are root-owned.
 
-// isMounted answers from /proc/mounts rather than from a command's exit code.
-// Both verbs care about the same thing — is this path a mount right now — and
-// asking the kernel is more honest than inferring it from fusermount's opinion.
-func isMounted(path string) bool {
-	b, err := os.ReadFile("/proc/mounts")
-	if err != nil {
-		return false
-	}
-	// /proc/mounts escapes spaces as \040; compare against the same encoding.
-	want := strings.ReplaceAll(path, " ", `\040`)
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) > 1 && f[1] == want {
-			return true
-		}
-	}
-	return false
-}
-
 // sshfsHint is the error for a missing sshfs. It names the nix route because
 // this host has nix and installing a system package for one command is a poor
 // trade.
@@ -88,7 +69,7 @@ func (a *app) mountCmd() *cobra.Command {
 			if err := a.requireInstance(name); err != nil {
 				return err
 			}
-			inst, _, err := a.c.Instance(name)
+			inst, _, err := a.b.Instance(name)
 			if err != nil {
 				return err
 			}
@@ -160,13 +141,13 @@ func (a *app) unmountCmd() *cobra.Command {
 				return err
 			}
 			// Idempotent. A mount released by Ctrl-C is the normal case, and
-			// reporting fusermount's "not found in /etc/mtab" for it turns a
+			// reporting the unmount command's "not found" for it turns a
 			// tidy-up into something that looks broken.
 			if !isMounted(abs) {
 				note("%s is not mounted; nothing to do", abs)
 				return nil
 			}
-			if out, err := exec.Command("fusermount", "-u", abs).CombinedOutput(); err != nil {
+			if out, err := exec.Command(unmountArgv[0], append(unmountArgv[1:], abs)...).CombinedOutput(); err != nil {
 				return fmt.Errorf("unmounting %s: %w\n%s", abs, err, out)
 			}
 			note("unmounted %s", abs)

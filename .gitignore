@@ -2,6 +2,8 @@
 /rig 
 # The guest build, which make builds and rig embeds; see internal/agent/guestbin.
 /internal/agent/guestbin/bin/rig-*
+# rig-guestd, which make builds and a Mac's rig embeds; see internal/vz/guestdbin.
+/internal/vz/guestdbin/bin/rig-guestd-*
 .claude
 
 # Guest flakes in this checkout lock against base/, which changes with every

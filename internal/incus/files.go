@@ -106,27 +106,6 @@ func (c *Client) Mkdir(name, guestPath string, mode fs.FileMode) error {
 	return err
 }
 
-// FileInfo is what the files endpoint says about a guest path, in the headers
-// of any request for it.
-type FileInfo struct {
-	Type     string // "file", "directory" or "symlink"
-	Mode     fs.FileMode
-	Size     int64 // a file's length; 0 for anything else
-	Modified time.Time
-}
-
-// NotAFileError is a guest path that exists but is not a regular file. The
-// endpoint answers a directory with its listing and a symlink with its target,
-// and reading either as a file's content is a wrong answer that exits 0.
-type NotAFileError struct {
-	Path string
-	Type string
-}
-
-func (e *NotAFileError) Error() string {
-	return fmt.Sprintf("%s is a %s in the guest, not a file", e.Path, e.Type)
-}
-
 // Stat asks for guestPath's headers alone, so learning what a path is never
 // transfers a file's content.
 func (c *Client) Stat(name, guestPath string) (FileInfo, error) {
@@ -169,7 +148,7 @@ func (c *Client) PullTo(name, guestPath string, w io.Writer) (FileInfo, error) {
 	defer resp.Body.Close()
 	info := fileInfo(resp.Header)
 	if info.Type != "file" {
-		return info, &NotAFileError{guestPath, info.Type}
+		return info, &NotAFileError{Path: guestPath, Type: info.Type}
 	}
 	_, err = io.Copy(w, resp.Body)
 	return info, err
@@ -182,12 +161,6 @@ func (c *Client) Pull(name, guestPath string) ([]byte, error) {
 		return nil, err
 	}
 	return b.Bytes(), nil
-}
-
-// GuestEntry is one path under a directory Tree walked, relative to it.
-type GuestEntry struct {
-	Rel string
-	FileInfo
 }
 
 // Tree lists everything under guestDir, each directory before what it
@@ -207,7 +180,7 @@ func (c *Client) Tree(name, guestDir string) ([]GuestEntry, error) {
 			if err != nil {
 				return err
 			}
-			out = append(out, GuestEntry{r, info})
+			out = append(out, GuestEntry{Rel: r, FileInfo: info})
 			if info.Type == "directory" {
 				if err := walk(r); err != nil {
 					return err

@@ -144,7 +144,7 @@ func (a *app) inputArgs(name string, devs []string, background bool) ([]string, 
 	if err := a.requireInstance(name); err != nil {
 		return nil, err
 	}
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func startInputUnit(vm string, cid uint32, devs []string) error {
 // was resolved against. A different ID is a different boot, which the
 // forwarder must not follow into.
 func (a *app) isLentVM(vm string, cid uint32) bool {
-	inst, _, err := a.c.Instance(vm)
+	inst, _, err := a.b.Instance(vm)
 	return err == nil && inst.Running() && inst.Config["volatile.vsock_id"] == strconv.FormatUint(uint64(cid), 10)
 }
 
@@ -257,7 +257,7 @@ func (a *app) untilStopped(ctx context.Context, vm string, cid uint32, stopped s
 // Failing here does not fail the start, since the VM is up and useful, but it
 // is said loudly, with the command that does it by hand.
 func (a *app) startInput(name string, wait bool) {
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil || inst.Config[inputKey] != manifest.InputHost {
 		return
 	}

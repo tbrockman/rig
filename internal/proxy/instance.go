@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -20,21 +21,54 @@ import (
 
 // An Instance is one guest's witmproxy: a user-scope witmproxy instance named
 // for the guest, installed and run by witmproxy's own CLI as a unit of the
-// operator's systemd user manager, with its state under the operator's home.
-// Its proxy listens on the bridge address at the guest's port and its
-// management API on the host's loopback at the guest's API port; both
-// follow from the guest's address, so an Instance is built from the record
-// and nothing is stored for it.
+// operator's systemd user manager (on a Mac, a LaunchAgent of theirs), with
+// its state under the operator's home. Its proxy listens on the bridge
+// address at the guest's port and its management API on the host's loopback
+// at the guest's API port; both follow from the guest's address, so an
+// Instance is built from the record and nothing is stored for it. A Mac's
+// guests all have the same address, each behind a holder of its own, so
+// there the port is the one thing recorded (MacInstanceFor).
 //
 // The instance's lifetime is the guest's: made at the first start that
 // proxies credentials, stopped with the VM, removed with it.
 type Instance struct {
 	VM string
+	// IP is the address the proxy sees the guest's connections come from,
+	// which its policy permits: on Linux the guest's own on the bridge,
+	// pinned to its proxy NIC; on a Mac the holder's, which relays them.
 	IP string
+
+	// A Mac guest's proxy: its port, recorded on the VM; the address it
+	// listens on, this host's loopback; and the one the guest names, its
+	// gateway, where its holder relays the port to that loopback.
+	port          int
+	listen, reach string
 }
 
 // InstanceFor is the proxy of the guest vm at ip on the bridge.
 func InstanceFor(vm, ip string) Instance { return Instance{VM: vm, IP: ip} }
+
+// MacSource is where a Mac guest's connections reach its proxy from, and so
+// what its policy permits: loopback, which its holder dials it on.
+const MacSource = "127.0.0.1"
+
+// MacInstanceFor is the proxy of the Mac guest vm whose record gives it
+// port: listening on loopback here, where the guest's holder relays what the
+// guest sends to its gateway at that port.
+func MacInstanceFor(vm string, port int, gateway string) Instance {
+	return Instance{VM: vm, IP: MacSource, port: port, listen: MacSource, reach: gateway}
+}
+
+// AllocatePort picks a Mac guest's proxy port: the lowest no other VM holds,
+// from the range the bridge's addresses give on Linux.
+func AllocatePort(used map[int]bool) (int, error) {
+	for p := policy.ProxyPortBase + 2; p <= policy.ProxyPortBase+254; p++ {
+		if !used[p] {
+			return p, nil
+		}
+	}
+	return 0, errors.New("every proxy port is taken: 253 VMs proxy credentials already")
+}
 
 // instancePrefix keeps rig's instances apart from the operator's own in
 // `witm service list --user`.
@@ -52,21 +86,49 @@ func VMOfInstance(name string) (string, bool) {
 	return strings.CutPrefix(name, instancePrefix)
 }
 
-// Unit is the systemd user unit witmproxy installs for it.
-func (i Instance) Unit() string { return "ez-witmproxy@" + i.Name() + ".service" }
+// Unit is the service witmproxy installs for it: a systemd user unit, or on
+// a Mac the label of a LaunchAgent.
+func (i Instance) Unit() string {
+	if runtime.GOOS == "darwin" {
+		return "co.ez.witmproxy." + i.Name()
+	}
+	return "ez-witmproxy@" + i.Name() + ".service"
+}
 
-// ProxyPort is where the guest reaches it, on the bridge address.
-func (i Instance) ProxyPort() int { return policy.ProxyPortOf(i.IP) }
+// ProxyPort is where the guest reaches it: on the bridge address, or on a
+// Mac at the guest's gateway and on loopback here.
+func (i Instance) ProxyPort() int {
+	if i.port != 0 {
+		return i.port
+	}
+	return policy.ProxyPortOf(i.IP)
+}
 
 // APIPort is where rig reaches its management API, on loopback.
-func (i Instance) APIPort() int { return policy.APIPortOf(i.IP) }
+func (i Instance) APIPort() int {
+	if i.port != 0 {
+		return i.port + policy.APIPortBase - policy.ProxyPortBase
+	}
+	return policy.APIPortOf(i.IP)
+}
 
 // ProxyURL is what the guest's HTTPS_PROXY names.
-func (i Instance) ProxyURL() string { return policy.ProxyURLFor(i.IP) }
+func (i Instance) ProxyURL() string {
+	if i.reach != "" {
+		return fmt.Sprintf("http://%s:%d", i.reach, i.ProxyPort())
+	}
+	return policy.ProxyURLFor(i.IP)
+}
 
 // ProxyBind and APIBind are the addresses witmproxy is told to listen on.
-func (i Instance) ProxyBind() string { return fmt.Sprintf("%s:%d", policy.ProxyAddr, i.ProxyPort()) }
-func (i Instance) APIBind() string   { return fmt.Sprintf("127.0.0.1:%d", i.APIPort()) }
+func (i Instance) ProxyBind() string {
+	host := policy.ProxyAddr
+	if i.listen != "" {
+		host = i.listen
+	}
+	return fmt.Sprintf("%s:%d", host, i.ProxyPort())
+}
+func (i Instance) APIBind() string { return fmt.Sprintf("127.0.0.1:%d", i.APIPort()) }
 
 // Server is the management API's URL.
 func (i Instance) Server() string { return "https://" + i.APIBind() }
@@ -85,14 +147,32 @@ func StateHome() (string, error) {
 	return filepath.Join(home, ".local", "state"), nil
 }
 
-// Root is the instance's state directory: its config, policy, database, CA
-// and log.
-func (i Instance) Root() (string, error) {
+// AppDir is where a user's witmproxy keeps its instances: StateHome's
+// witmproxy on Linux, ~/.witmproxy anywhere else. The rule witmproxy
+// applies, so rig finds what witmproxy writes.
+func AppDir() (string, error) {
+	if runtime.GOOS != "linux" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, ".witmproxy"), nil
+	}
 	state, err := StateHome()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(state, "witmproxy", "instances", i.Name()), nil
+	return filepath.Join(state, "witmproxy"), nil
+}
+
+// Root is the instance's state directory: its config, policy, database, CA
+// and log.
+func (i Instance) Root() (string, error) {
+	app, err := AppDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(app, "instances", i.Name()), nil
 }
 
 func (i Instance) under(parts ...string) (string, error) {
@@ -115,8 +195,16 @@ func (i Instance) ConfigFile() (string, error) { return i.under("config.toml") }
 // PolicyFile is the instance's egress policy, written by rig.
 func (i Instance) PolicyFile() (string, error) { return i.under("policy.toml") }
 
-// UnitFile is where witmproxy writes the user unit.
+// UnitFile is where witmproxy writes the user unit, or on a Mac the
+// LaunchAgent's property list.
 func (i Instance) UnitFile() (string, error) {
+	if runtime.GOOS == "darwin" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, "Library", "LaunchAgents", i.Unit()+".plist"), nil
+	}
 	base := os.Getenv("XDG_CONFIG_HOME")
 	if !filepath.IsAbs(base) {
 		home, err := os.UserHomeDir()
@@ -138,11 +226,11 @@ func (i Instance) Installed() bool {
 // not the guest still exists: rig rm takes the instance away with the VM, so
 // one without a VM was deleted some other way.
 func InstalledVMs() []string {
-	state, err := StateHome()
+	app, err := AppDir()
 	if err != nil {
 		return nil
 	}
-	entries, err := os.ReadDir(filepath.Join(state, "witmproxy", "instances"))
+	entries, err := os.ReadDir(filepath.Join(app, "instances"))
 	if err != nil {
 		return nil
 	}
@@ -302,10 +390,33 @@ func (i Instance) Logs(follow bool, lines int) error {
 	return cmd.Run()
 }
 
-// Running asks the user manager whether the unit is active.
+// Running asks the user manager whether the unit is active, or on a Mac
+// launchd whether the agent has a process.
 func (i Instance) Running() bool {
+	if runtime.GOOS == "darwin" {
+		uid := fmt.Sprint(os.Getuid())
+		// The login session's domain, or the user's with no session (ssh).
+		for _, d := range []string{"gui/" + uid, "user/" + uid} {
+			if out, err := exec.Command("launchctl", "print", d+"/"+i.Unit()).Output(); err == nil {
+				return launchdRunning(string(out))
+			}
+		}
+		return false
+	}
 	out, _ := exec.Command("systemctl", "--user", "is-active", i.Unit()).Output()
 	return strings.TrimSpace(string(out)) == "active"
+}
+
+// launchdRunning reads `launchctl print`'s answer for a job: its own
+// "state = running", not a nested section's.
+func launchdRunning(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "\t") && !strings.HasPrefix(line, "\t\t") &&
+			strings.TrimSpace(line) == "state = running" {
+			return true
+		}
+	}
+	return false
 }
 
 // Linger reports whether the operator's user manager keeps running without a

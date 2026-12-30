@@ -1,0 +1,4 @@
+make builds rig-guestd (cmd/rig-guestd) here, as rig-guestd-<os>-<arch>,
+before it builds rig on a Mac, which embeds this directory. The binaries are
+not committed: a checkout that has not run make embeds only this file, and
+`rig start` says so.

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -127,13 +128,13 @@ func TestGitSafeHintIsPasteable(t *testing.T) {
 // outcome — is this still a mount — rather than the exit code of the command
 // they wrapped, which is non-zero for an interrupt that did exactly what was
 // asked.
-func TestIsMountedReadsProcMounts(t *testing.T) {
+func TestIsMountedReadsTheMountTable(t *testing.T) {
 	if isMounted("/definitely/not/a/mount/point/xyzzy") {
 		t.Error("reported a nonexistent path as mounted")
 	}
-	// / is always a mount on Linux; if this fails the parser is wrong.
+	// / is always a mount; if this fails the parser is wrong.
 	if !isMounted("/") {
-		t.Error("did not recognise / as a mount; /proc/mounts parsing is broken")
+		t.Error("did not recognise / as a mount; reading the mount table is broken")
 	}
 }
 
@@ -696,6 +697,9 @@ func TestPointAtSchemaRewritesOnlyTheComment(t *testing.T) {
 // holds a card, and waits for its exec so it holds the node when it is looked at.
 func holdingFull(t *testing.T) (pid int, done <-chan error) {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("what holds a device is read from /proc, on an Incus host")
+	}
 	f, err := os.Open("/dev/full")
 	if err != nil {
 		t.Fatal(err)
@@ -891,7 +895,8 @@ func TestRmAndDeleteFollowTheirConventionsForF(t *testing.T) {
 // outlives the daemon. Reclaiming the card then must stop, before sudo, and
 // say how to go ahead deliberately.
 func TestReclaimingTheCardRefusesWhenIncusCannotBeAsked(t *testing.T) {
-	a := &app{c: incus.New(filepath.Join(t.TempDir(), "no-incus.socket"))}
+	c := incus.New(filepath.Join(t.TempDir(), "no-incus.socket"))
+	a := &app{b: c, c: c}
 	for _, verb := range [][]string{
 		{"desktop", "--pci", "0000:2b:00.0"},
 		{"return", "--pci", "0000:2b:00.0"},
@@ -904,5 +909,65 @@ func TestReclaimingTheCardRefusesWhenIncusCannotBeAsked(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "cannot ask Incus") || !strings.Contains(err.Error(), "--force") {
 			t.Errorf("host %s: got %v; want a refusal naming --force", verb[0], err)
 		}
+	}
+}
+
+// x86_64 keeps the plain path, so a guest flake that does not use mkGuest
+// still builds there; ARM names the system mkGuest puts beside it.
+func TestBuildAttrFollowsTheHostArchitecture(t *testing.T) {
+	for goarch, want := range map[string]string{
+		"amd64": "path:/p#nixosConfigurations.daw.config.system.build.",
+		"arm64": "path:/p#nixosConfigurations.daw.aarch64-linux.config.system.build.",
+	} {
+		if got := buildAttr("path:/p", "daw", goarch); got != want {
+			t.Errorf("%s: got %s, want %s", goarch, got, want)
+		}
+	}
+}
+
+// On a Mac, rig init writes only what a Mac VM can take, and still the
+// commented examples of everything it can.
+func TestInitForAMacLeavesOutWhatAMacCannotGive(t *testing.T) {
+	tmpl, err := os.ReadFile("../../project-template/rig.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := forMac(fillManifest(string(tmpl), "proj", "0000:2b:00.0", "10de:abcd"))
+	m, err := manifest.Parse([]byte(mac))
+	if err != nil {
+		t.Fatalf("does not parse: %v\n%s", err, mac)
+	}
+	if err := macManifestCheck(m); err != nil {
+		t.Fatalf("asks a Mac for what it cannot give: %v", err)
+	}
+	if m.Guest.Name != "proj" || m.Guest.CPUs.Count != 4 || m.Guest.Memory != "8GiB" {
+		t.Errorf("guest: %+v", m.Guest)
+	}
+	for _, gone := range []string{"\nhost:", "pci:", "lspci", "pinned", "# devices:", "# input:", "through the ACL"} {
+		if strings.Contains(mac, gone) {
+			t.Errorf("%q is still there", gone)
+		}
+	}
+	for _, kept := range []string{"# env_file:", "# proxy:", "# volumes:", "# ports:", "# forwards:", "# agent:", "# network: none", "  #   until_done: true"} {
+		if !strings.Contains(mac, kept) {
+			t.Errorf("%q went too", kept)
+		}
+	}
+	// Uncommenting what is left still asks nothing a Mac refuses.
+	var on []string
+	for _, l := range strings.Split(mac, "\n") {
+		for _, p := range []string{"  # ports:", "  #   - \"8080", "  # forwards:", "  # env_file:", "  # proxy:", "  #   credentials:", "  #     ANTHROPIC_API_KEY:"} {
+			if strings.HasPrefix(l, p) {
+				l = strings.Replace(l, "# ", "", 1)
+			}
+		}
+		on = append(on, l)
+	}
+	m, err = manifest.Parse([]byte(strings.Join(on, "\n")))
+	if err != nil {
+		t.Fatalf("uncommented: %v", err)
+	}
+	if err := macManifestCheck(m); err != nil || len(m.Guest.Ports) != 1 || len(m.Guest.Forwards) != 1 || !m.Proxied() {
+		t.Fatalf("uncommented: %v %+v", err, m.Guest)
 	}
 }

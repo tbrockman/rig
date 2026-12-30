@@ -301,14 +301,23 @@ func StandInsIn(out string) map[string]string {
 // guest; the proxy is reached over that NIC directly.
 func GuestSetup(ip string) string {
 	return fmt.Sprintf(`set -e
-ip link show %[4]s >/dev/null 2>&1 || { echo "no %[4]s in this guest: the image predates the proxy NIC (rig image build, then recreate the VM)"; exit 1; }
-ip link set %[4]s up
-ip -4 addr flush dev %[4]s
-ip addr replace %[5]s/%[6]d dev %[4]s
-install -d -m 755 %[1]s
+ip link show %[1]s >/dev/null 2>&1 || { echo "no %[1]s in this guest: the image predates the proxy NIC (rig image build, then recreate the VM)"; exit 1; }
+ip link set %[1]s up
+ip -4 addr flush dev %[1]s
+ip addr replace %[2]s/%[3]d dev %[1]s
+`, policy.ProxyGuestNIC, ip, policy.ProxyPrefix) + guestBundle()
+}
+
+// GuestBundleSetup is GuestSetup for a guest with no proxy NIC, a Mac's: it
+// reaches its proxy at its gateway, through its holder, so the bundle is
+// all there is to make.
+func GuestBundleSetup() string { return "set -e\n" + guestBundle() }
+
+func guestBundle() string {
+	return fmt.Sprintf(`install -d -m 755 %[1]s
 cat "$(readlink -f /etc/ssl/certs/ca-bundle.crt)" %[2]s > %[3]s.tmp && mv %[3]s.tmp %[3]s
 chmod 644 %[2]s %[3]s
-`, GuestCADir, GuestCA, GuestBundle, policy.ProxyGuestNIC, ip, policy.ProxyPrefix)
+`, GuestCADir, GuestCA, GuestBundle)
 }
 
 // GuestTeardown ends the guest's half: the certificate goes, so nothing in
@@ -327,6 +336,14 @@ if ip -4 route show default 2>/dev/null | grep -q 'dev %[1]s'; then echo "%[1]s 
 timeout 5 bash -c 'exec 3<>/dev/tcp/%[3]s/%[4]d' 2>/dev/null || { echo "nothing answers at %[3]s:%[4]d from %[1]s: the guest's witmproxy is not running there, or the host firewall drops the bridge (rig proxy status; docs/RUNBOOK.md)"; exit 1; }
 echo "%[2]s on %[1]s; no default route; %[3]s:%[4]d answers"
 `, policy.ProxyGuestNIC, ip, policy.ProxyAddr, policy.ProxyPortOf(ip))
+}
+
+// GuestGatewayProbe is GuestNICProbe for a Mac's guest: its proxy answers at
+// its gateway's port. The holder dials the proxy before it accepts the
+// guest's connection, so an answer means the proxy is listening behind it.
+func GuestGatewayProbe(gateway string, port int) string {
+	return fmt.Sprintf(`timeout 5 bash -c 'exec 3<>/dev/tcp/%[1]s/%[2]d' 2>/dev/null || { echo "nothing answers at %[1]s:%[2]d: the guest's witmproxy is not running, or its holder started before the VM was given the port (rig proxy status; rig restart)"; exit 1; }
+echo "%[1]s:%[2]d answers: the holder relays it to this guest's proxy"`, gateway, port)
 }
 
 // GuestProbe proves, from inside the guest, that a request to host goes

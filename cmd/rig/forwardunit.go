@@ -79,7 +79,7 @@ func stopForwardUnit(vm string) error {
 // guest is up. Failing here does not fail the start, since the VM is up and
 // useful, but it is said loudly, with the command that does it by hand.
 func (a *app) startForwards(name string, wait bool) {
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return
 	}

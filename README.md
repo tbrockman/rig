@@ -4,7 +4,8 @@
 lets you decide exactly which of the host's resources each VM gets: the GPU,
 a USB controller, one USB device, published ports, storage, pinned CPUs, your
 keyboard and mouse. It's built on [Incus](https://linuxcontainers.org/incus/),
-and is pretty much entirely vibe-coded.
+and is pretty much entirely vibe-coded. It runs on a Mac too, with macOS
+guests as well as NixOS ones ([On a Mac](#on-a-mac)).
 
 It started as a sandbox for unattended coding agents
 ([Claude Code](https://claude.com/claude-code), running with permission prompts
@@ -44,6 +45,30 @@ supported.
   card.
 - Optional: `sshfs` for `rig mount`; [witmproxy](https://witmproxy.rs)
   running as a service for `proxy.credentials` (docs/RUNBOOK.md).
+
+## On a Mac
+
+On a Mac with Apple silicon, rig runs VMs through Apple's
+Virtualization.framework instead of Incus, with the same verbs, manifests and
+`rig verify`. Each VM runs in a holder of its own, under launchd, whose
+userspace network is the VM's only one: it refuses this Mac, the LAN and
+every private range unless a port or forward is granted.
+
+- Build with `make`, which signs rig with the virtualization entitlement.
+- NixOS images need a Linux builder for nix (nix-darwin's
+  `nix.linux-builder`), or are built elsewhere and `rig image import`ed.
+- `rig image build --macos` makes a macOS guest from Apple's restore image.
+  At most two run at once.
+- `guest.proxy` works for NixOS guests: each guest's holder relays one port
+  of its gateway to that guest's witmproxy on this Mac's loopback. The proxy
+  sees every connection come from 127.0.0.1, so a stand-in that leaks from
+  the guest also works from any process on the Mac, whoever's; on Linux it
+  works from the guest alone.
+- Not on a Mac: device passthrough, pinned CPUs, input and `rig mount`. Not
+  in a macOS guest yet: volumes, `guest.proxy` and `rig agent`. Its
+  `env_file` is `/var/run/rig/env`, on a tmpfs rig mounts.
+
+`docs/RUNBOOK.md` section 8 sets one up.
 
 ## Install
 
@@ -349,7 +374,8 @@ What doesn't:
 
 ## Status
 
-A personal tool, verified on one host (x86_64, one NVIDIA card, Incus 6.0.5).
+A personal tool, verified on one host (x86_64, one NVIDIA card, Incus 6.0.5),
+and on one Mac (Apple silicon, macOS 26.6, a NixOS guest and a macOS one).
 
 ## License
 

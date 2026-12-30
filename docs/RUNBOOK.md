@@ -207,3 +207,77 @@ The integration suite refuses to run while anything else is up. It needs the
 ```bash
 go test -tags integration ./integration/ -run TestGuestVerbs -v
 ```
+
+## 8. A Mac instead
+
+On a Mac with Apple silicon, rig runs VMs through Apple's
+Virtualization.framework, and none of steps 1–6 applies: there is no Incus,
+no ACL and no profile. Each VM's only network is its holder's, which refuses
+this Mac, the LAN and every private range from the moment it starts.
+
+```bash
+sw_vers -productVersion             # developed on 26
+xcode-select -p                     # the command line tools: cgo and codesign
+nix --version                       # with flakes, for NixOS guests
+go version                          # 1.26
+make                                # rig, signed with com.apple.security.virtualization
+codesign -d --entitlements - ./rig  # the entitlement is there
+```
+
+`go install` cannot sign, and an unsigned rig is refused by the framework;
+build with `make`. Its signature is ad hoc unless `RIG_SIGN` names an identity
+in your keychain. macOS ties a Local Network answer to the signature, so an ad
+hoc one is asked about again after each rebuild.
+
+**A NixOS image** is built on a Linux builder:
+
+```bash
+# nix-darwin:  nix.linux-builder.enable = true;  then darwin-rebuild switch
+# without it:  nix run nixpkgs#darwin.linux-builder, listed in /etc/nix/machines
+rig image build
+```
+
+Without a builder, build
+`nixosConfigurations.guest.vz.aarch64-linux.config.system.build.vzImage` on
+a Linux machine and bring its `.raw` disk over:
+`rig image import --alias rig-base <disk.raw>`.
+
+**A macOS image** is Apple's restore image, installed:
+
+```bash
+rig image build --macos     # fetches about 20 GB once, then installs (about a quarter of an hour)
+```
+
+The restore image stays in `~/Library/Caches/rig/restore`; delete it once the
+build is done if you need the space. `--ipsw` installs one you have. The guest
+has no user account, and `rig exec` runs as root in zsh; its credentials, if
+the manifest has an `env_file`, are in `/var/run/rig/env` (there is no
+`/run`). macOS runs at most two macOS guests at once.
+
+**Local Network.** The holders run under launchd, as rig, so macOS's Local
+Network setting is rig's own. Until rig is allowed in System Settings >
+Privacy & Security > Local Network, macOS itself keeps the holder from LAN
+peers (the gateway excepted), and `rig verify` marks the checks that leaves
+unproven as advisory, naming the setting.
+
+**Proxied credentials** (section 6) need `witm` on PATH. witmproxy publishes
+no macOS binary, so build it from its repository, which needs nothing but a
+Rust toolchain (nix has one); then `rig proxy setup` checks it, and that is
+all a Mac needs:
+
+```bash
+cd <witmproxy's repository>   # ezcorg/mono; the crate is src/apps/witmproxy
+nix shell nixpkgs#cargo nixpkgs#rustc -c cargo install --locked --path src/apps/witmproxy --root ~/.local
+rig proxy setup
+```
+
+Each guest's proxy is a LaunchAgent of yours, `co.ez.witmproxy.rig-<vm>`,
+with its state in `~/.witmproxy/instances/rig-<vm>`; it lives with your login
+session, as the holders do. The guest reaches it at `192.168.127.1:<port>`,
+which its holder relays to `127.0.0.1:<port>` here; the port is the one
+`rig apply` recorded (`rig doctor <vm>` says which). There is no bridge, no
+ACL and no firewall rule. NixOS guests only, so far.
+
+`make test` runs on a Mac too, the framework's tests with it; the integration
+suite is Incus's. Nothing yet runs a Mac's VMs under test: `rig verify`, run
+against a NixOS guest and a macOS one, is the proof.

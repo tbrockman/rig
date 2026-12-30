@@ -15,33 +15,6 @@ import (
 	"github.com/coder/websocket"
 )
 
-// ExecOpts drives Exec.
-//
-// The defaults absorb two Incus behaviours that are easy to get wrong by hand:
-//
-//   - a bare `bash -c` in a guest runs with a stub PATH (/usr/bin:/bin and
-//     friends), none of which exist on NixOS. Commands run through a *login*
-//     shell so the system profile is on PATH.
-//   - stdin is closed immediately unless asked for, so a command that reads it
-//     gets EOF rather than hanging forever.
-type ExecOpts struct {
-	Dir       string            // cd here first
-	Env       map[string]string // extra environment
-	Stdin     bool              // forward our stdin
-	Timeout   time.Duration     // 0 means no limit
-	Streaming bool              // stream to our stdout/stderr instead of capturing
-}
-
-// ExitError reports a non-zero exit from the guest command. Separating it from
-// transport failures lets callers tell "the command said no" from "the VM is
-// unreachable".
-type ExitError struct {
-	Code   int
-	Output string
-}
-
-func (e *ExitError) Error() string { return fmt.Sprintf("command exited %d", e.Code) }
-
 // execFDs mirrors the async response, whose top-level metadata is the whole
 // operation object; the fd secrets are inside the operation's own metadata.
 type execFDs struct {

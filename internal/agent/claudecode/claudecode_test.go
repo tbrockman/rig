@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -377,6 +378,9 @@ type runnerDir struct {
 
 func newRunnerDir(t *testing.T) *runnerDir {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the runner is written for a Linux guest: timeout(1), GNU date")
+	}
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("no bash")
 	}

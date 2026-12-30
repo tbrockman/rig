@@ -168,11 +168,15 @@ func configDrift(inst *incus.Instance, want map[string]string) []string {
 // alias is missing, an `image:` has to be there already.
 func (a *app) ensureImage(m *manifest.Manifest) error {
 	alias := m.ImageAlias()
-	if a.c.ImageExists(alias) {
+	if a.imageExists(alias) {
 		return nil
 	}
 	if m.Guest.Flake == "" {
-		return fmt.Errorf("no such image: %s\n  Build it:  rig image build --alias %s", alias, alias)
+		hint := "rig image build --alias " + alias
+		if a.onMac() {
+			hint = buildHint(alias)
+		}
+		return fmt.Errorf("no such image: %s\n  Build it:  %s", alias, hint)
 	}
 	ref, attr := m.FlakeRef()
 	note("no image %s yet; building it from %s#%s", alias, ref, attr)
@@ -181,8 +185,11 @@ func (a *app) ensureImage(m *manifest.Manifest) error {
 
 // newFromManifest creates the instance the file describes.
 func (a *app) newFromManifest(m *manifest.Manifest, profile string) error {
+	if a.onMac() {
+		return a.vzNewFromManifest(m)
+	}
 	name := m.Guest.Name
-	if a.c.Exists(name) {
+	if a.b.Exists(name) {
 		return fmt.Errorf("%s already exists", name)
 	}
 	if err := checkCPUs(m); err != nil {
@@ -204,7 +211,7 @@ func (a *app) newFromManifest(m *manifest.Manifest, profile string) error {
 		return err
 	}
 	if m.Guest.Network == manifest.NetworkNone || m.Proxied() {
-		inst, _, err := a.c.Instance(name)
+		inst, _, err := a.b.Instance(name)
 		if err != nil {
 			return err
 		}
@@ -217,7 +224,7 @@ func (a *app) newFromManifest(m *manifest.Manifest, profile string) error {
 		}
 	}
 	if len(m.Guest.Volumes) > 0 {
-		inst, _, err := a.c.Instance(name)
+		inst, _, err := a.b.Instance(name)
 		if err != nil {
 			return err
 		}
@@ -230,7 +237,7 @@ func (a *app) newFromManifest(m *manifest.Manifest, profile string) error {
 		}
 	}
 	if len(m.Guest.Ports) > 0 {
-		inst, _, err := a.c.Instance(name)
+		inst, _, err := a.b.Instance(name)
 		if err != nil {
 			return err
 		}
@@ -248,19 +255,11 @@ func (a *app) newFromManifest(m *manifest.Manifest, profile string) error {
 // reconcileManifest brings an existing instance's record to the file. Limits
 // on a running VM are recorded but take effect at the next start, and the
 // caller is told so.
-func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
+// reconcileRecord brings the record's keys to what the manifest wants, and
+// says what a running VM takes only at its next start. Both backends keep
+// the same record, so this is apply's part that does not depend on which.
+func (a *app) reconcileRecord(m *manifest.Manifest, inst *incus.Instance, want map[string]string) ([]string, error) {
 	name := m.Guest.Name
-	inst, _, err := a.c.Instance(name)
-	if err != nil {
-		return nil, fmt.Errorf("no instance %s", name)
-	}
-	if err := checkCPUs(m); err != nil {
-		return nil, err
-	}
-	want, err := desired(m)
-	if err != nil {
-		return nil, err
-	}
 	var changes []string
 	for _, key := range sortedKeys(want) {
 		// The image a VM was made from is a fact about its disk, which apply
@@ -269,15 +268,21 @@ func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
 		if inst.Config[key] == want[key] || key == imageKey {
 			continue
 		}
-		if inst.Running() && strings.HasPrefix(key, "limits.") {
+		if inst.Running() && strings.HasPrefix(key, "limits.") && !a.onMac() {
 			changes = append(changes, fmt.Sprintf("%s: %s -> %s (deferred: %s is running; takes effect at the next start)",
 				key, firstNonEmpty(inst.Config[key], "<unset>"), want[key], name))
 			continue
 		}
-		if err := a.c.SetConfigKey(name, key, want[key]); err != nil {
+		if err := a.b.SetConfigKey(name, key, want[key]); err != nil {
 			return changes, err
 		}
-		changes = append(changes, key+": "+firstNonEmpty(inst.Config[key], "<unset>")+" -> "+firstNonEmpty(want[key], "<unset>"))
+		change := key + ": " + firstNonEmpty(inst.Config[key], "<unset>") + " -> " + firstNonEmpty(want[key], "<unset>")
+		// A Mac's holder reads the limits when it starts the VM, so the
+		// record can take them now.
+		if inst.Running() && strings.HasPrefix(key, "limits.") {
+			change += " (" + name + " is running; takes effect at the next start)"
+		}
+		changes = append(changes, change)
 	}
 	if inst.Running() && inst.Config[devices.DevicesKey] != want[devices.DevicesKey] {
 		changes = append(changes, "note: a running VM keeps the devices it started with; rig restart "+name+" to hand it the new set")
@@ -304,7 +309,7 @@ func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
 			}
 		}
 		if len(clear) > 0 {
-			if err := a.c.SetConfigKeys(name, clear); err != nil {
+			if err := a.b.SetConfigKeys(name, clear); err != nil {
 				return changes, err
 			}
 			changes = append(changes, "note: guest.agent changed, so the options recorded by the last rig agent start are cleared; the next start reads the file")
@@ -316,6 +321,29 @@ func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
 	if inst.Running() && inst.Config[forwardsKey] != want[forwardsKey] {
 		changes = append(changes, "note: the forwards are held from the next start; for this run:  rig forward "+name+" --background")
 	}
+	return changes, nil
+}
+
+func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
+	if a.onMac() {
+		return a.vzReconcile(m)
+	}
+	name := m.Guest.Name
+	inst, _, err := a.b.Instance(name)
+	if err != nil {
+		return nil, fmt.Errorf("no instance %s", name)
+	}
+	if err := checkCPUs(m); err != nil {
+		return nil, err
+	}
+	want, err := desired(m)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := a.reconcileRecord(m, inst, want)
+	if err != nil {
+		return changes, err
+	}
 	// The network device and the ports, in an order that matters. A mask is
 	// lifted before ports are published, because they need the NIC back; it
 	// is put on after ports are withdrawn, because withdrawing them removes
@@ -323,7 +351,7 @@ func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
 	// behind with nothing attached.
 	none := m.Guest.Network == manifest.NetworkNone
 	if !none {
-		if inst, _, err = a.c.Instance(name); err != nil {
+		if inst, _, err = a.b.Instance(name); err != nil {
 			return changes, err
 		}
 		netChanges, err := a.reconcileNetwork(inst, false, m.Proxied(), false)
@@ -335,7 +363,7 @@ func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
 	// Ports are reconciled from the file directly, not from the record just
 	// written: the record is for later verbs, and this is the verb with the
 	// file in hand.
-	inst, _, err = a.c.Instance(name)
+	inst, _, err = a.b.Instance(name)
 	if err != nil {
 		return changes, err
 	}
@@ -345,7 +373,7 @@ func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
 		return changes, fmt.Errorf("publishing ports: %w", err)
 	}
 	if none {
-		if inst, _, err = a.c.Instance(name); err != nil {
+		if inst, _, err = a.b.Instance(name); err != nil {
 			return changes, err
 		}
 		netChanges, err := a.reconcileNetwork(inst, true, false, false)
@@ -354,7 +382,7 @@ func (a *app) reconcileManifest(m *manifest.Manifest) ([]string, error) {
 			return changes, err
 		}
 	}
-	if inst, _, err = a.c.Instance(name); err != nil {
+	if inst, _, err = a.b.Instance(name); err != nil {
 		return changes, err
 	}
 	volChanges, err := volumes.Reconcile(a.c, inst, m.Guest.Volumes, false)
@@ -660,7 +688,7 @@ func (a *app) reconcileNetwork(inst *incus.Instance, none, proxied, dryRun bool)
 	if proxied {
 		ip := policy.ProxyIPOf(inst)
 		if ip == "" {
-			instances, err := a.c.Instances()
+			instances, err := a.b.Instances()
 			if err != nil {
 				return nil, err
 			}

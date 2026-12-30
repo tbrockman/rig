@@ -19,8 +19,10 @@
 package vsock
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -28,9 +30,22 @@ import (
 // CIDHost is the well-known context ID a guest uses to reach its hypervisor.
 const CIDHost = 2
 
+// Socket is a new vsock stream socket, closed on exec. The flag is set after
+// the socket is made, under the fork lock, because macOS has no SOCK_CLOEXEC.
+func Socket() (int, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM, 0)
+	if err != nil {
+		return -1, err
+	}
+	unix.CloseOnExec(fd)
+	return fd, nil
+}
+
 // Dial connects to a listener inside the guest with the given context ID.
 func Dial(cid, port uint32) (*os.File, error) {
-	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	fd, err := Socket()
 	if err != nil {
 		return nil, fmt.Errorf("vsock socket: %w", err)
 	}
@@ -46,6 +61,9 @@ func Dial(cid, port uint32) (*os.File, error) {
 type Listener struct {
 	fd   int
 	port uint32
+	// file and raw are a ListenNonblock listener's, for the poller.
+	file *os.File
+	raw  syscall.RawConn
 }
 
 // Listen binds a vsock port for connections from any guest.
@@ -55,7 +73,7 @@ type Listener struct {
 // second guest could connect to the same port, and nothing here identifies
 // which one did.
 func Listen(port uint32) (*Listener, error) {
-	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	fd, err := Socket()
 	if err != nil {
 		return nil, fmt.Errorf("vsock socket: %w", err)
 	}
@@ -80,7 +98,64 @@ func (l *Listener) Accept() (*os.File, error) {
 	return os.NewFile(uintptr(nfd), fmt.Sprintf("vsock:accepted:%d", l.port)), nil
 }
 
-func (l *Listener) Close() error { return unix.Close(l.fd) }
+func (l *Listener) Close() error {
+	if l.file != nil {
+		return l.file.Close()
+	}
+	return unix.Close(l.fd)
+}
+
+// ListenNonblock is Listen for a server that also starts processes, as
+// rig-guestd does. Its listener and every connection it accepts are
+// non-blocking, so Go's poller carries them: a read holds no thread, and
+// Close ends one in progress. Each connection is accepted and marked
+// close-on-exec under the fork lock, which a blocking accept could not hold,
+// so no child is ever started holding a connection open.
+func ListenNonblock(port uint32) (*Listener, error) {
+	l, err := Listen(port)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.SetNonblock(l.fd, true); err != nil {
+		unix.Close(l.fd)
+		return nil, err
+	}
+	l.file = os.NewFile(uintptr(l.fd), fmt.Sprintf("vsock:listen:%d", port))
+	if l.raw, err = l.file.SyscallConn(); err != nil {
+		l.file.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// AcceptConn waits for a connection on a ListenNonblock listener.
+func (l *Listener) AcceptConn() (*os.File, error) {
+	if l.raw == nil {
+		return nil, errors.New("vsock: AcceptConn needs a ListenNonblock listener")
+	}
+	var nfd int
+	var aerr error
+	err := l.raw.Read(func(fd uintptr) bool {
+		syscall.ForkLock.RLock()
+		nfd, _, aerr = unix.Accept(int(fd))
+		if aerr == nil {
+			unix.CloseOnExec(nfd)
+		}
+		syscall.ForkLock.RUnlock()
+		return !errors.Is(aerr, unix.EAGAIN)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if aerr != nil {
+		return nil, aerr
+	}
+	if err := unix.SetNonblock(nfd, true); err != nil {
+		unix.Close(nfd)
+		return nil, err
+	}
+	return os.NewFile(uintptr(nfd), fmt.Sprintf("vsock:accepted:%d", l.port)), nil
+}
 
 // PeerCID is the context ID of the guest on the other end of an accepted
 // connection: which VM is talking, for a listener every VM can reach.

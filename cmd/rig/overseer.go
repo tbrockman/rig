@@ -213,7 +213,7 @@ func (a *app) overseerFacts(m *manifest.Manifest) *agent.OverseerFacts {
 		f.Forwards = strings.Join(ports, ", ")
 	}
 	brief := m.ResolvedAgent().PromptFile
-	inst, _, err := a.c.Instance(m.Guest.Name)
+	inst, _, err := a.b.Instance(m.Guest.Name)
 	if err == nil {
 		f.Exists, f.Running = true, inst.Running()
 		f.AgentSession = inst.Config[agent.SessionKey]
@@ -228,7 +228,7 @@ func (a *app) overseerFacts(m *manifest.Manifest) *agent.OverseerFacts {
 		}
 	}
 	switch {
-	case !f.Exists && !a.c.ImageExists(m.ImageAlias()):
+	case !f.Exists && !a.imageExists(m.ImageAlias()):
 		f.Missing = append(f.Missing, "the image and the VM: rig apply -f "+m.Path+" --start builds and creates them")
 	case !f.Exists:
 		f.Missing = append(f.Missing, "the VM: rig apply -f "+m.Path+" --start")

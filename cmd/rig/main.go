@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -23,8 +24,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/sys/unix"
 
+	"github.com/tbrockman/rig/internal/backend"
 	"github.com/tbrockman/rig/internal/cpuset"
 	"github.com/tbrockman/rig/internal/creds"
 	"github.com/tbrockman/rig/internal/devices"
@@ -34,7 +35,9 @@ import (
 	"github.com/tbrockman/rig/internal/policy"
 	"github.com/tbrockman/rig/internal/ports"
 	"github.com/tbrockman/rig/internal/proxy"
+	"github.com/tbrockman/rig/internal/tty"
 	"github.com/tbrockman/rig/internal/volumes"
+	"github.com/tbrockman/rig/internal/vz"
 )
 
 // managedKey marks instances rig created. rm refuses anything without it, so it
@@ -45,17 +48,35 @@ const managedKey = "user.rig.managed"
 const (
 	defaultImage = "rig-base"
 	gpuImage     = "rig-nvidia" // rig image build --attr guest-nvidia --alias rig-nvidia
+	macOSImage   = "rig-macos"  // rig image build --macos, on a Mac
 )
 
 var nameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}$`)
 
+// app is what every verb runs against. b is the backend that holds the VMs,
+// which every verb can use; c is the same Incus client, for the verbs and
+// grants only Incus has, and nil on a host without it.
 type app struct {
+	b   backend.Backend
 	c   *incus.Client
+	vz  *vz.Client // a Mac's backend, and nil elsewhere
 	cfg devices.Config
 }
 
 func main() {
-	a := &app{c: incus.New(""), cfg: devices.ConfigFromEnv()}
+	a := &app{cfg: devices.ConfigFromEnv()}
+	if runtime.GOOS == "darwin" {
+		// A Mac runs VMs itself, through Virtualization.framework.
+		v, err := vz.New()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "rig: %v\n", err)
+			os.Exit(1)
+		}
+		a.b, a.vz = v, v
+	} else {
+		c := incus.New("")
+		a.b, a.c = c, c
+	}
 
 	root := &cobra.Command{
 		Use:   "rig",
@@ -90,6 +111,9 @@ func main() {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	if a.onMac() {
+		root.Long = macLong
+	}
 	// Grouped so the sharp verbs stay visibly separate in help. They used to be
 	// a second binary; that only ever encoded this distinction.
 	root.AddGroup(
@@ -107,6 +131,10 @@ func main() {
 		a.claimCmd(), a.releaseCmd(), a.applyCmd(), a.setupCmd(), a.hostCmd(), a.imageCmd(),
 	)
 	root.AddCommand(a.overseerCmd(root))
+	if h := a.holderCmd(); h != nil {
+		root.AddCommand(h)
+	}
+	a.refuseOnMac(root)
 	auditVerbs(root)
 
 	if err := root.Execute(); err != nil {
@@ -184,7 +212,7 @@ func (a *app) requireInstance(name string) error {
 	if !nameRE.MatchString(name) {
 		return fmt.Errorf("not a valid instance name: %s", name)
 	}
-	if !a.c.Exists(name) {
+	if !a.b.Exists(name) {
 		return fmt.Errorf("no such instance: %s", name)
 	}
 	return nil
@@ -230,7 +258,7 @@ func (a *app) setEnvFile(name, envFile string) error {
 	if err != nil || abs == "" {
 		return err
 	}
-	if err := a.c.SetConfigKey(name, creds.InstanceKey, abs); err != nil {
+	if err := a.b.SetConfigKey(name, creds.InstanceKey, abs); err != nil {
 		return err
 	}
 	note("credentials for %s now come from %s", name, abs)
@@ -265,8 +293,21 @@ func (a *app) newCmd() *cobra.Command {
 			if !nameRE.MatchString(name) {
 				return fmt.Errorf("not a valid instance name: %s", name)
 			}
-			if a.c.Exists(name) {
+			if a.b.Exists(name) {
 				return fmt.Errorf("%s already exists", name)
+			}
+			if a.onMac() {
+				if gpu {
+					return errors.New("--gpu: a Mac passes no host devices to a VM")
+				}
+				absEnv, err := absEnvFile(envFile)
+				if err != nil {
+					return err
+				}
+				if !cmd.Flags().Changed("disk") {
+					disk = "" // the image says, for a macOS one
+				}
+				return a.vzNew(name, image, cpus, memory, disk, absEnv, start)
 			}
 			if !a.c.ImageExists(image) {
 				build := "rig image build"
@@ -329,11 +370,11 @@ func (a *app) afterNew(name, profile string, start bool) error {
 	// Isolation is inherited from the profile. Verify it landed
 	// rather than assuming: a new VM with no ACL is the failure this
 	// project exists to prevent, and it is silent.
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return err
 	}
-	if !policy.Isolated(inst, a.cfg.ACL) {
+	if !a.onMac() && !policy.Isolated(inst, a.cfg.ACL) {
 		fix := "rig setup"
 		if profile != policy.DefaultProfile {
 			fix += " --profile " + profile
@@ -407,7 +448,10 @@ func (a *app) startInstance(name string, timeout time.Duration, wait bool) error
 }
 
 func (a *app) start(name string, timeout time.Duration, wait, allowUnisolated, killHolders bool) error {
-	inst, _, err := a.c.Instance(name)
+	if a.onMac() {
+		return a.vzStart(name, timeout, wait)
+	}
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return err
 	}
@@ -452,7 +496,7 @@ func (a *app) start(name string, timeout time.Duration, wait, allowUnisolated, k
 		a.startForwards(name, wait)
 		return nil
 	}
-	if err := a.c.WaitAgent(name, timeout); err != nil {
+	if err := a.b.WaitAgent(name, timeout); err != nil {
 		note("WARNING: %v", err)
 		note("         Look at:  rig logs %s", name)
 		return err
@@ -463,7 +507,7 @@ func (a *app) start(name string, timeout time.Duration, wait, allowUnisolated, k
 	// timeout for it only delays the credential injection below.
 	if len(inst.NICs()) == 0 {
 		note("%s is up; it has no network device, so there is no address to wait for", name)
-	} else if addr, err := a.c.WaitAddress(name, timeout); err != nil {
+	} else if addr, err := a.b.WaitAddress(name, timeout); err != nil {
 		note("WARNING: %v", err)
 	} else {
 		note("up at %s", addr)
@@ -471,7 +515,7 @@ func (a *app) start(name string, timeout time.Duration, wait, allowUnisolated, k
 	a.startInput(name, wait)
 
 	// Re-read: the instance changed when it started.
-	inst, _, err = a.c.Instance(name)
+	inst, _, err = a.b.Instance(name)
 	if err != nil {
 		return err
 	}
@@ -527,8 +571,9 @@ func (a *app) credsCmd() *cobra.Command {
 		Use:     "creds <vm> <env-file>",
 		GroupID: "guest",
 		Short:   "Re-inject credentials into a running VM, without restarting it",
-		Long: "Writes <env-file> to " + creds.GuestPath + " in a running guest, and\n" +
-			"records the path for later starts.\n\n" +
+		Long: "Writes <env-file> to " + creds.GuestPath + " in a running guest (in a macOS\n" +
+			"guest " + creds.MacOSGuestPath + ", on a tmpfs rig mounts), and records the path\n" +
+			"for later starts.\n\n" +
 			"For a credential that went stale under a VM that is otherwise fine —\n" +
 			"an OAuth snapshot invalidated by a refresh on the host, most often.\n\n" +
 			"The file is named explicitly, never inferred from what the instance\n" +
@@ -552,7 +597,7 @@ func (a *app) credsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			inst, _, err := a.c.Instance(name)
+			inst, _, err := a.b.Instance(name)
 			if err != nil {
 				return err
 			}
@@ -571,7 +616,7 @@ func (a *app) credsCmd() *cobra.Command {
 				return err
 			}
 			note("injected %d credential(s) from %s into %s (tmpfs; gone on stop)",
-				n, abs, creds.GuestPath)
+				n, abs, a.credsPath(name))
 			if inst.Config[proxy.InstanceKey] != "" {
 				note("a running agent keeps its current process, and the swap has reached it already: its stand-in is unchanged and its proxy holds the new value")
 			} else {
@@ -625,6 +670,9 @@ func (a *app) stop(name string, timeout time.Duration, keep bool) error {
 }
 
 func (a *app) stopForce(name string, timeout time.Duration, keep, force bool) error {
+	if a.onMac() {
+		return a.vzStop(name, timeout, force)
+	}
 	if err := devices.StopForce(a.c, a.cfg, name, int(timeout.Seconds()), force); err != nil {
 		return err
 	}
@@ -632,11 +680,11 @@ func (a *app) stopForce(name string, timeout time.Duration, keep, force bool) er
 	stopForwards(name)
 	stopWatchUnit(name)
 	// Its credentials leave the proxy with it; the next start puts them back.
-	if inst, _, err := a.c.Instance(name); err == nil {
+	if inst, _, err := a.b.Instance(name); err == nil {
 		a.proxyRevoke(inst)
 	}
 	if keep {
-		inst, _, err := a.c.Instance(name)
+		inst, _, err := a.b.Instance(name)
 		if err == nil && len(inst.PassthroughDevices()) > 0 {
 			note("devices left attached to %s", name)
 		}
@@ -749,7 +797,7 @@ func (a *app) setupCmd() *cobra.Command {
 			// Instance-level NIC overrides win over the profile, so reconciling
 			// the profile does not necessarily isolate everything. Those are left
 			// alone — an override may be deliberate — but they are worth naming.
-			instances, err := a.c.Instances()
+			instances, err := a.b.Instances()
 			if err != nil {
 				return err
 			}
@@ -806,7 +854,7 @@ func (a *app) applyCmd() *cobra.Command {
 				return err
 			}
 			name := m.Guest.Name
-			inst, _, err := a.c.Instance(name)
+			inst, _, err := a.b.Instance(name)
 			if err != nil {
 				// Not there yet: this is a create.
 				if dryRun {
@@ -818,6 +866,21 @@ func (a *app) applyCmd() *cobra.Command {
 				}
 				note("created %s from %s", name, m.Path)
 				return a.afterNew(name, profile, start)
+			}
+			if dryRun && a.onMac() {
+				drift, err := a.vzDrift(inst, m)
+				if err != nil {
+					return err
+				}
+				if len(drift) == 0 {
+					fmt.Printf("%s matches %s; nothing to do.\n", name, m.Path)
+				} else {
+					fmt.Printf("%s would change:\n", name)
+					for _, d := range drift {
+						fmt.Printf("  %s\n", d)
+					}
+				}
+				return nil
 			}
 			if dryRun {
 				want, err := desired(m)
@@ -857,7 +920,7 @@ func (a *app) applyCmd() *cobra.Command {
 			if err != nil || !start {
 				return err
 			}
-			if inst, _, err = a.c.Instance(name); err == nil && inst.Running() {
+			if inst, _, err = a.b.Instance(name); err == nil && inst.Running() {
 				return nil
 			}
 			return a.startInstance(name, 3*time.Minute, true)
@@ -940,7 +1003,7 @@ func (a *app) remove(name string, force, yes, dropVolumes bool) error {
 	if err := a.requireInstance(name); err != nil {
 		return err
 	}
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return err
 	}
@@ -979,6 +1042,9 @@ func (a *app) remove(name string, force, yes, dropVolumes bool) error {
 		if err := a.stop(name, 2*time.Minute, false); err != nil {
 			return err
 		}
+	}
+	if a.onMac() {
+		return a.vzRemove(inst, dropVolumes)
 	}
 	note("deleting %s and its disk (including /work)", name)
 	if err := a.c.DeleteInstance(name); err != nil {
@@ -1029,7 +1095,10 @@ func (a *app) doctorCmd() *cobra.Command {
 			if err := a.requireInstance(name); err != nil {
 				return err
 			}
-			inst, _, err := a.c.Instance(name)
+			if a.onMac() {
+				return a.vzDoctor(name, image, cmd.Flags().Changed("image"))
+			}
+			inst, _, err := a.b.Instance(name)
 			if err != nil {
 				return err
 			}
@@ -1231,60 +1300,7 @@ func (a *app) doctorCmd() *cobra.Command {
 
 			// Proxied credentials: what the record asks, whether the guest's
 			// proxy is there and running. The values never print.
-			proxied, proxyErr := proxy.Decode(inst.Config[proxy.InstanceKey])
-			proxyIP := policy.ProxyIPOf(inst)
-			if proxyErr != nil {
-				check("proxied credentials", false, proxyErr.Error())
-			} else if len(proxied) > 0 {
-				asked := proxy.DescribeRecord(proxied)
-				check("proxy nic", proxyIP != "", firstNonEmpty(proxyIP, "none on "+policy.ProxyNetwork+":  rig apply -f, with the VM stopped"))
-				if inst.Config[proxy.EgressKey] == manifest.EgressInternet {
-					info("proxy egress", "internet: everything the isolated NIC may reach, through the proxy too; this host and the LAN refused")
-				} else {
-					info("proxy egress", "the credentials' hosts only (guest.proxy.egress: internet widens it)")
-				}
-				if err := proxy.WitmHasUserScope(); err != nil {
-					check("witmproxy", false, lastLine(err.Error()))
-				} else if proxyIP != "" {
-					pi := proxy.InstanceFor(name, proxyIP)
-					if on, known := proxy.Linger(); known && !on {
-						info("linger", "off: the proxies stop when you log out;  rig proxy setup")
-					}
-					// The host's firewall sits between a guest and its
-					// proxy; its status needs root, the kernel log does not.
-					if ports.HostFirewall() {
-						if n := proxy.RecentlyBlocked(); n > 0 {
-							check("host firewall", false, fmt.Sprintf("ufw dropped %d packet(s) from guests to their proxies in the last 10 minutes;  rig proxy setup admits them:  %s", n, proxy.UFWRule()))
-						} else {
-							info("host firewall", "ufw is active; no drops from guests in the last 10 minutes (rig proxy setup admits their proxy ports)")
-						}
-					}
-					switch {
-					case !pi.Installed() && !inst.Running():
-						info("proxy", pi.Name()+" at "+pi.ProxyBind()+" (made at start)")
-					case !pi.Installed():
-						check("proxy", false, pi.Name()+" was never made:  rig creds "+name+" <env-file>")
-					case !pi.Running() && !inst.Running():
-						info("proxy", pi.Name()+" at "+pi.ProxyBind()+" (stopped with the VM)")
-					case !pi.Running():
-						check("proxy", false, pi.Name()+" is not running while the VM is:  rig creds "+name+" <env-file>;  rig proxy log "+name)
-					default:
-						if c, err := pi.Connect(); err != nil {
-							check("proxy", false, lastLine(err.Error()))
-						} else {
-							check("proxy", true, pi.Name()+" at "+pi.ProxyBind())
-							if p, err := c.RigPlugin(); err != nil || p == nil {
-								check("proxy plugin", false, proxy.PluginID+" is not in it:  rig creds "+name+" <env-file>")
-							} else if !p.Enabled {
-								check("proxy plugin", false, proxy.PluginID+" "+p.Version+" is disabled:  rig creds "+name+" <env-file>")
-							} else {
-								check("proxy plugin", true, proxy.PluginID+" "+p.Version)
-							}
-							check("proxied credentials", true, asked)
-						}
-					}
-				}
-			}
+			proxied := a.doctorProxy(inst, check, info)
 
 			if !inst.Running() {
 				fmt.Printf("  --    %-22s %s\n", "guest checks", "skipped: instance is "+inst.Status)
@@ -1294,10 +1310,10 @@ func (a *app) doctorCmd() *cobra.Command {
 				return nil
 			}
 
-			agentErr := a.c.WaitAgent(name, 15*time.Second)
+			agentErr := a.b.WaitAgent(name, 15*time.Second)
 			check("guest agent", agentErr == nil, errText(agentErr, "responds"))
 
-			addr, addrErr := a.c.GlobalIPv4(name)
+			addr, addrErr := a.b.GlobalIPv4(name)
 			check("ipv4 address", addrErr == nil && addr != "",
 				firstNonEmpty(addr, "none — DHCP may still be running"))
 
@@ -1314,57 +1330,18 @@ func (a *app) doctorCmd() *cobra.Command {
 						info(label, d.ID+" is not plugged into this host right now (a KVM on another input?); it joins the guest when it appears")
 						continue
 					}
-					out, err := a.c.Exec(name, probe, incus.ExecOpts{Timeout: 30 * time.Second})
+					out, err := a.b.Exec(name, probe, incus.ExecOpts{Timeout: 30 * time.Second})
 					check(label, err == nil, lastLine(firstNonEmpty(strings.TrimSpace(out), d.Address())))
 				}
 
 				if inst.Config[creds.InstanceKey] != "" {
-					_, err := a.c.Exec(name, "test -r "+creds.GuestPath, incus.ExecOpts{Timeout: 15 * time.Second})
+					_, err := a.b.Exec(name, "test -r "+creds.GuestPath, incus.ExecOpts{Timeout: 15 * time.Second})
 					check("credentials", err == nil, creds.GuestPath)
 				}
 				// Configured is not proven: ask the guest to fetch from one
-				// proxied host and show whose certificate it saw. The proxy's
-				// means the request went through it.
-				if len(proxied) > 0 && proxyErr == nil {
-					if proxyIP != "" {
-						out, err := a.c.Exec(name, proxy.GuestNICProbe(proxyIP), incus.ExecOpts{Timeout: 30 * time.Second})
-						check("proxy nic in guest", err == nil, lastLine(strings.TrimSpace(out)))
-					}
-					probed := map[string]bool{}
-					for _, v := range sortedKeys(proxied) {
-						e, err := manifest.ParseEndpoint(proxied[v][0])
-						if err != nil || strings.HasPrefix(e.Host, "*.") {
-							continue // a wildcard names no one host to fetch from
-						}
-						host := e.Host
-						if probed[host] {
-							continue
-						}
-						probed[host] = true
-						out, err := a.c.Exec(name, proxy.GuestProbe(policy.ProxyURLFor(proxyIP), host), incus.ExecOpts{Timeout: 45 * time.Second})
-						var exit *incus.ExitError
-						if errors.As(err, &exit) && exit.Code == 2 {
-							info("proxy for "+host, lastLine(out)+" (not proven; rebuild the image for curl)")
-							continue
-						}
-						check("proxy for "+host, err == nil, lastLine(firstNonEmpty(strings.TrimSpace(out), "intercepted")))
-					}
-					// And what it does with a host the manifest does not
-					// name: refuses it, or carries it when egress says so.
-					if proxyIP != "" {
-						internet := inst.Config[proxy.EgressKey] == manifest.EgressInternet
-						label := "proxy refuses the rest"
-						if internet {
-							label = "proxy to the internet"
-						}
-						out, err := a.c.Exec(name, proxy.GuestEgressProbe(policy.ProxyURLFor(proxyIP), internet), incus.ExecOpts{Timeout: 45 * time.Second})
-						var exit *incus.ExitError
-						if errors.As(err, &exit) && exit.Code == 2 {
-							info(label, lastLine(out)+" (not proven)")
-						} else {
-							check(label, err == nil, lastLine(firstNonEmpty(strings.TrimSpace(out), "ok")))
-						}
-					}
+				// proxied host and show whose certificate it saw.
+				if proxied != nil {
+					a.doctorProxyGuest(inst, proxied, check, info)
 				}
 			}
 
@@ -1396,7 +1373,7 @@ func (a *app) logsCmd() *cobra.Command {
 			if err := a.requireInstance(name); err != nil {
 				return err
 			}
-			log, err := a.c.ConsoleLog(name)
+			log, err := a.b.ConsoleLog(name)
 			if err != nil {
 				return err
 			}
@@ -1408,7 +1385,7 @@ func (a *app) logsCmd() *cobra.Command {
 			if !follow {
 				return nil
 			}
-			return followConsole(time.Second, log, func() (string, error) { return a.c.ConsoleLog(name) },
+			return followConsole(time.Second, log, func() (string, error) { return a.b.ConsoleLog(name) },
 				func(s string) { fmt.Print(s) })
 		},
 	}
@@ -1453,7 +1430,7 @@ func (a *app) execCmd() *cobra.Command {
 			if err := a.requireInstance(args[0]); err != nil {
 				return err
 			}
-			_, err := a.c.Exec(args[0], guestCommand(args[1:]), incus.ExecOpts{
+			_, err := a.b.Exec(args[0], guestCommand(args[1:]), incus.ExecOpts{
 				Dir: dir, Stdin: stdin, Timeout: timeout, Streaming: true,
 			})
 			return err
@@ -1506,7 +1483,7 @@ func (a *app) shellCmd() *cobra.Command {
 			if err := a.requireInstance(args[0]); err != nil {
 				return err
 			}
-			return a.c.Shell(args[0])
+			return a.b.Shell(args[0])
 		},
 	}
 }
@@ -1529,10 +1506,7 @@ func confirm(question, flag string) (bool, error) {
 	return false, nil
 }
 
-func isTerminal(f *os.File) bool {
-	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
-	return err == nil
-}
+func isTerminal(f *os.File) bool { return tty.Is(f) }
 
 // driftAlias picks the image alias `doctor` measures an instance against.
 //

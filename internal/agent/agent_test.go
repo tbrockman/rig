@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -183,6 +184,9 @@ func TestParseProbeReadsTheDoneMarker(t *testing.T) {
 // a mismatched index silently produces a command that asks the wrong question.
 // So it is run, against a directory laid out the way the guest lays it out.
 func TestStatusProbeReadsTheChannel(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the probe is written for a Linux guest: /proc, GNU date and df")
+	}
 	d := t.TempDir()
 	write := func(name, content string) {
 		t.Helper()

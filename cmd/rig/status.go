@@ -15,9 +15,9 @@ import (
 	"github.com/tbrockman/rig/internal/devices"
 	"github.com/tbrockman/rig/internal/incus"
 	"github.com/tbrockman/rig/internal/manifest"
-	"github.com/tbrockman/rig/internal/policy"
 	"github.com/tbrockman/rig/internal/proxy"
 	"github.com/tbrockman/rig/internal/volumes"
+	"github.com/tbrockman/rig/internal/vz"
 )
 
 // What Incus records about VMs, read back. Nothing here runs in a guest, so
@@ -49,10 +49,10 @@ func (a *app) vmRows(instances []incus.Instance, holders []devices.Holder, withA
 			r.Devices = append(r.Devices, h.Device)
 			r.HasGPU = r.HasGPU || h.Kind == manifest.KindGPU
 		}
-		unisolated, _ := policy.Report(inst, a.cfg.ACL)
+		unisolated, _ := a.isolationReport(inst)
 		r.Isolated = len(unisolated) == 0
 		if withAddress && inst.Running() {
-			r.Address, _ = a.c.GlobalIPv4(inst.Name)
+			r.Address, _ = a.b.GlobalIPv4(inst.Name)
 		}
 		rows = append(rows, r)
 	}
@@ -74,7 +74,7 @@ func (a *app) listCmd() *cobra.Command {
 		Short:   "Every VM, one line each: state, address, devices, isolation",
 		Args:    cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			instances, err := a.c.Instances()
+			instances, err := a.b.Instances()
 			if err != nil {
 				return err
 			}
@@ -120,12 +120,14 @@ func (a *app) statusCmd() *cobra.Command {
 			if len(args) > 0 {
 				return a.describeVMs(args, asJSON)
 			}
-			instances, err := a.c.Instances()
+			instances, err := a.b.Instances()
 			if err != nil {
 				return err
 			}
-			if err := devices.CheckProfiles(a.c, instances); err != nil {
-				return err
+			if !a.onMac() {
+				if err := devices.CheckProfiles(a.c, instances); err != nil {
+					return err
+				}
 			}
 			holders := devices.Holders(instances)
 			rows := a.vmRows(instances, holders, false)
@@ -137,7 +139,10 @@ func (a *app) statusCmd() *cobra.Command {
 				// "card" is the address the next claim would use, discovered
 				// even when nothing holds it, so callers need not re-implement
 				// the lookup.
-				card, _ := devices.DiscoverPCI(a.c, a.cfg)
+				var card string
+				if !a.onMac() {
+					card, _ = devices.DiscoverPCI(a.c, a.cfg)
+				}
 				return printJSON(map[string]any{
 					"card": card, "holders": holders, "instances": rows,
 				})
@@ -189,20 +194,24 @@ func (a *app) statusCmd() *cobra.Command {
 
 // vmDetail is everything rig recorded on one instance.
 type vmDetail struct {
-	Name         string              `json:"name"`
-	Status       string              `json:"status"`
-	Managed      bool                `json:"managed"`
-	Address      string              `json:"address,omitempty"`
-	Manifest     string              `json:"manifest,omitempty"`
-	Image        string              `json:"image,omitempty"`
-	ImageBuilt   string              `json:"image_built,omitempty"`
-	CPUs         string              `json:"cpus,omitempty"`
-	Memory       string              `json:"memory,omitempty"`
-	Isolated     bool                `json:"isolated"`
-	Isolation    string              `json:"isolation"`
-	Devices      []devices.Holder    `json:"devices"`
-	Ports        []string            `json:"ports"`
-	Forwards     []int               `json:"forwards"`
+	Name       string           `json:"name"`
+	Status     string           `json:"status"`
+	Managed    bool             `json:"managed"`
+	Address    string           `json:"address,omitempty"`
+	Manifest   string           `json:"manifest,omitempty"`
+	Image      string           `json:"image,omitempty"`
+	ImageBuilt string           `json:"image_built,omitempty"`
+	CPUs       string           `json:"cpus,omitempty"`
+	Memory     string           `json:"memory,omitempty"`
+	Isolated   bool             `json:"isolated"`
+	Isolation  string           `json:"isolation"`
+	Devices    []devices.Holder `json:"devices"`
+	Ports      []string         `json:"ports"`
+	Forwards   []int            `json:"forwards"`
+	// forwardsHeld says who carries the forwards now, for the text form.
+	forwardsHeld string
+	// OS is a Mac VM's guest system: linux or macos.
+	OS           string              `json:"os,omitempty"`
 	Volumes      map[string]string   `json:"volumes"` // name -> path in the guest
 	Input        string              `json:"input,omitempty"`
 	EnvFile      string              `json:"env_file,omitempty"`
@@ -216,11 +225,11 @@ func (a *app) vmDetail(name string) (vmDetail, error) {
 	if err := a.requireInstance(name); err != nil {
 		return vmDetail{}, err
 	}
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return vmDetail{}, err
 	}
-	unisolated, noEgress := policy.Report(inst, a.cfg.ACL)
+	unisolated, noEgress := a.isolationReport(inst)
 	d := vmDetail{
 		Name:         inst.Name,
 		Status:       inst.Status,
@@ -241,11 +250,17 @@ func (a *app) vmDetail(name string) (vmDetail, error) {
 		Egress:       inst.Config[proxy.EgressKey],
 		AgentSession: inst.Config[agent.SessionKey],
 	}
+	if a.onMac() {
+		d.Isolation = "its one NIC is its holder's userspace network"
+		if len(inst.NICs()) == 0 {
+			d.Isolation = "no network device"
+		}
+	}
 	if d.Devices == nil {
 		d.Devices = []devices.Holder{}
 	}
 	if inst.Running() {
-		d.Address, _ = a.c.GlobalIPv4(name)
+		d.Address, _ = a.b.GlobalIPv4(name)
 	}
 	recorded, err := recordedPorts(inst)
 	if err != nil {
@@ -253,6 +268,15 @@ func (a *app) vmDetail(name string) (vmDetail, error) {
 	}
 	for _, p := range recorded {
 		d.Ports = append(d.Ports, p.String())
+	}
+	switch {
+	case a.onMac():
+		d.forwardsHeld = a.vzForwardsHeld(name)
+		d.OS = a.vmOS(name)
+	case forwardActive(name):
+		d.forwardsHeld = "held by rig-forward-" + name + " while it runs"
+	default:
+		d.forwardsHeld = "not held now; rig start holds them, or: rig forward " + name + " --background"
 	}
 	if fwd, err := recordedForwards(inst); err != nil {
 		return d, err
@@ -400,19 +424,19 @@ func printDetail(d vmDetail) {
 		for _, p := range d.Forwards {
 			fwd = append(fwd, fmt.Sprintf("127.0.0.1:%d", p))
 		}
-		held := "held by rig-forward-" + d.Name + " while it runs"
-		if !forwardActive(d.Name) {
-			held = "not held now; rig start holds them, or: rig forward " + d.Name + " --background"
-		}
+		held := d.forwardsHeld
 		line("forwards", strings.Join(fwd, ", ")+" over vsock ("+held+")")
 	}
 	var vols []string
 	for _, name := range sortedKeys(d.Volumes) {
 		vols = append(vols, name+" at "+d.Volumes[name])
 	}
-	if len(vols) == 0 {
+	switch {
+	case len(vols) == 0 && d.OS == vz.OSMacOS:
+		line("volumes", "none; a macOS guest keeps its data on its disk, which rig rm deletes with the VM")
+	case len(vols) == 0:
 		line("volumes", "none; /work is on its disk, and rig rm deletes it with the VM")
-	} else {
+	default:
 		line("volumes", none(vols))
 	}
 	switch {

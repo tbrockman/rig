@@ -1,3 +1,5 @@
+//go:build linux
+
 // Command rig-input puts the host's keyboard and mouse into this guest.
 //
 // `rig host input <vm>` on the host grabs its keyboards and mice while input

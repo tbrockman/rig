@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/tbrockman/rig/internal/policy"
 	"github.com/tbrockman/rig/internal/ports"
 	"github.com/tbrockman/rig/internal/proxy"
+	"github.com/tbrockman/rig/internal/vz"
 )
 
 // Credentials the guest never holds: see internal/proxy for the design. This
@@ -27,6 +30,41 @@ import (
 // Each proxy is a witmproxy instance in the operator's user scope: no root
 // for any of this.
 
+// credsPath is where name's guest keeps its credentials: /run/rig/env, or in
+// a macOS guest, which has no /run, /var/run/rig/env.
+func (a *app) credsPath(name string) string {
+	if a.onMac() && a.vmOS(name) == vz.OSMacOS {
+		return creds.MacOSGuestPath
+	}
+	return creds.GuestPath
+}
+
+// writeCreds puts content where name's guest keeps its credentials. A Linux
+// guest's /run is a tmpfs; a macOS guest's directory becomes one first, and
+// is proven one, or nothing is written.
+func (a *app) writeCreds(name string, content []byte) (int, error) {
+	p := a.credsPath(name)
+	if p == creds.MacOSGuestPath {
+		if out, err := a.b.Exec(name, creds.MacOSTmpfs(), incus.ExecOpts{Timeout: 30 * time.Second}); err != nil {
+			return 0, fmt.Errorf("no tmpfs in %s for its credentials, so none were written: %w\n%s", name, err, strings.TrimSpace(out))
+		}
+	}
+	return creds.WriteAt(a.b, name, p, content)
+}
+
+// proxyInstanceOf is inst's proxy, as its record finds it: on Linux by the
+// address its proxy NIC pins, on a Mac by the port the record holds, since
+// every guest there has the same address. ok is false when the record has
+// neither: apply has not given the VM its way to a proxy.
+func (a *app) proxyInstanceOf(inst *incus.Instance) (proxy.Instance, bool) {
+	if a.onMac() {
+		port, _ := strconv.Atoi(inst.Config[vz.ProxyPortKey])
+		return proxy.MacInstanceFor(inst.Name, port, vz.Gateway.String()), port > 0
+	}
+	ip := policy.ProxyIPOf(inst)
+	return proxy.InstanceFor(inst.Name, ip), ip != ""
+}
+
 // proxyPreflight is what `rig start` checks before claiming anything, for a VM
 // whose record asks for the proxy: that every piece exists. Found here, with
 // the VM still stopped, rather than once it is up with no credentials.
@@ -38,15 +76,23 @@ func (a *app) proxyPreflight(inst *incus.Instance) error {
 		return fmt.Errorf("%s asks for proxied credentials but has no credential file recorded.\n"+
 			"  rig apply -f with env_file set, or rig start %s --env <file>", inst.Name, inst.Name)
 	}
-	if policy.ProxyIPOf(inst) == "" {
+	if _, ok := a.proxyInstanceOf(inst); !ok && a.onMac() {
+		return fmt.Errorf("%s asks for proxied credentials but has no proxy port recorded.\n"+
+			"  rig apply -f <its rig.yaml> gives it one", inst.Name)
+	} else if !ok {
 		return fmt.Errorf("%s asks for proxied credentials but has no NIC on %s.\n"+
 			"  rig apply -f <its rig.yaml> gives it one; the VM must be stopped for that", inst.Name, policy.ProxyNetwork)
 	}
-	if _, err := a.c.Network(policy.ProxyNetwork); err != nil {
-		return fmt.Errorf("the proxy network %s does not exist on this host:  rig proxy setup", policy.ProxyNetwork)
+	if !a.onMac() {
+		if _, err := a.c.Network(policy.ProxyNetwork); err != nil {
+			return fmt.Errorf("the proxy network %s does not exist on this host:  rig proxy setup", policy.ProxyNetwork)
+		}
 	}
 	if err := proxy.WitmHasUserScope(); err != nil {
 		return err
+	}
+	if a.onMac() {
+		return nil
 	}
 	if on, known := proxy.Linger(); known && !on {
 		note("WARNING: your session manager does not linger, so %s's proxy stops when you log out:  rig proxy setup", inst.Name)
@@ -60,7 +106,7 @@ func (a *app) proxyPreflight(inst *incus.Instance) error {
 // values and where they may go; the guest is handed the proxy and the
 // certificate it needs to trust. Returns how many variables the guest got.
 func (a *app) injectCredentials(name, envFile string) (int, error) {
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return 0, err
 	}
@@ -76,13 +122,14 @@ func (a *app) injectCredentials(name, envFile string) (int, error) {
 		// A manifest that no longer proxies anything: whatever the proxy
 		// held for this VM goes, and the guest's copy is the file as it is.
 		a.proxyRevoke(inst)
-		return creds.Write(a.c, name, content)
+		return a.writeCreds(name, content)
 	}
-	ip := policy.ProxyIPOf(inst)
-	if ip == "" {
+	pi, ok := a.proxyInstanceOf(inst)
+	if !ok && a.onMac() {
+		return 0, fmt.Errorf("%s has no proxy port recorded; rig apply -f gives it one", inst.Name)
+	} else if !ok {
 		return 0, fmt.Errorf("%s has no NIC on %s; rig apply -f gives it one", inst.Name, policy.ProxyNetwork)
 	}
-	pi := proxy.InstanceFor(inst.Name, ip)
 	// The harness says how the agent trusts an extra certificate; the rest
 	// of the environment is the same for every tool.
 	h, err := agent.ForInstance(inst.Config)
@@ -94,7 +141,7 @@ func (a *app) injectCredentials(name, envFile string) (int, error) {
 	// changed. At a start the file is not there yet, and every stand-in is new.
 	keep := map[string]string{}
 	if inst.Running() {
-		if out, err := a.c.Exec(name, proxy.GuestStandIns(creds.GuestPath), incus.ExecOpts{Timeout: 15 * time.Second}); err == nil {
+		if out, err := a.b.Exec(name, proxy.GuestStandIns(a.credsPath(name)), incus.ExecOpts{Timeout: 15 * time.Second}); err == nil {
 			keep = proxy.StandInsIn(out)
 		}
 	}
@@ -120,7 +167,7 @@ func (a *app) injectCredentials(name, envFile string) (int, error) {
 	if err := a.proxyGrant(inst, pi, rules); err != nil {
 		return 0, err
 	}
-	if _, err := creds.Write(a.c, name, guestEnv); err != nil {
+	if _, err := a.writeCreds(name, guestEnv); err != nil {
 		return 0, err
 	}
 	note("proxied, so the guest holds a stand-in and its proxy the value: %s", proxy.Describe(rules))
@@ -134,8 +181,11 @@ func (a *app) injectCredentials(name, envFile string) (int, error) {
 // this guest, and nothing else), started, rig's plugin in it with the rules,
 // and the proxy's certificate in the guest.
 func (a *app) proxyGrant(inst *incus.Instance, pi proxy.Instance, rules []proxy.Rule) error {
-	if _, err := policy.EnsureProxyACL(a.c, inst.Name, pi.IP, false); err != nil {
-		return err
+	// A Mac's guest has no NIC to filter: its holder relays the one port.
+	if !a.onMac() {
+		if _, err := policy.EnsureProxyACL(a.c, inst.Name, pi.IP, false); err != nil {
+			return err
+		}
 	}
 	if !pi.Installed() {
 		password, err := proxy.NewPassword()
@@ -176,13 +226,17 @@ func (a *app) proxyGrant(inst *incus.Instance, pi proxy.Instance, rules []proxy.
 	if err != nil {
 		return err
 	}
-	if err := a.c.Mkdir(inst.Name, proxy.GuestCADir, 0o755); err != nil {
+	if err := a.b.Mkdir(inst.Name, proxy.GuestCADir, 0o755); err != nil {
 		return err
 	}
-	if err := a.c.WriteFile(inst.Name, proxy.GuestCA, ca, 0o644); err != nil {
+	if err := a.b.WriteFile(inst.Name, proxy.GuestCA, ca, 0o644); err != nil {
 		return err
 	}
-	if out, err := a.c.Exec(inst.Name, proxy.GuestSetup(pi.IP), incus.ExecOpts{Timeout: 60 * time.Second}); err != nil {
+	setup := proxy.GuestSetup(pi.IP)
+	if a.onMac() {
+		setup = proxy.GuestBundleSetup()
+	}
+	if out, err := a.b.Exec(inst.Name, setup, incus.ExecOpts{Timeout: 60 * time.Second}); err != nil {
 		return fmt.Errorf("setting the proxy up in %s: %w\n%s", inst.Name, err, strings.TrimSpace(out))
 	}
 	return nil
@@ -201,7 +255,7 @@ func (a *app) proxyRevoke(inst *incus.Instance) { a.proxyRelease(inst, false) }
 func (a *app) proxyRemove(inst *incus.Instance) { a.proxyRelease(inst, true) }
 
 func (a *app) proxyRelease(inst *incus.Instance, remove bool) {
-	pi := proxy.InstanceFor(inst.Name, policy.ProxyIPOf(inst))
+	pi, _ := a.proxyInstanceOf(inst)
 	if inst.Config[proxy.InstanceKey] == "" && !pi.Installed() && !remove {
 		return
 	}
@@ -217,7 +271,7 @@ func (a *app) proxyRelease(inst *incus.Instance, remove bool) {
 			note("stopped %s's proxy; its credentials left with it", inst.Name)
 		}
 	}
-	if inst.Running() && a.c.Exists(inst.Name) {
+	if inst.Running() && a.b.Exists(inst.Name) {
 		_, _ = a.exec(inst.Name, proxy.GuestTeardown())
 	}
 	if !remove {
@@ -230,6 +284,9 @@ func (a *app) proxyRelease(inst *incus.Instance, remove bool) {
 		} else {
 			note("removed %s's proxy and everything it held", inst.Name)
 		}
+	}
+	if a.onMac() {
+		return
 	}
 	if err := policy.DeleteProxyACL(a.c, inst.Name); err != nil {
 		note("WARNING: could not remove ACL %s: %v", policy.ProxyACLName(inst.Name), err)
@@ -258,6 +315,22 @@ func (a *app) proxyCmd() *cobra.Command {
 			"its first NIC is untouched and `rig verify` still holds. `rig proxy setup`\n" +
 			"makes the host ready once.",
 	}
+	if a.onMac() {
+		cmd.Long = "A manifest's guest.proxy.credentials names variables from its env_file\n" +
+			"that the guest never sees. The guest gets a stand-in; a witmproxy on this\n" +
+			"Mac, running rig's plugin for that guest alone, puts the real value into\n" +
+			"HTTPS requests to the endpoints named, and into nothing else. A guest that\n" +
+			"leaks everything it holds leaks a string worth nothing anywhere but there.\n\n" +
+			"Each guest has a proxy of its own: a witmproxy instance of yours, run as a\n" +
+			"LaunchAgent (no root), made at the guest's first start, stopped and removed\n" +
+			"with the guest, with a policy that lets the guest reach the hosts its\n" +
+			"manifest names and nothing else; with guest.proxy.egress: internet,\n" +
+			"everything its own network may reach, this Mac and the LAN still refused.\n" +
+			"The guest reaches it at its gateway, " + vz.Gateway.String() + ", on a port its record\n" +
+			"holds; its holder relays that port to the proxy on this Mac's loopback, and\n" +
+			"nothing else changes in the guest's network, so `rig verify` still holds.\n" +
+			"A NixOS guest only, so far. `rig proxy setup` checks this Mac is ready."
+	}
 	cmd.AddCommand(a.proxySetupCmd(), a.proxyStatusCmd(), a.proxyLogCmd())
 	return cmd
 }
@@ -278,6 +351,9 @@ func (a *app) proxySetupCmd() *cobra.Command {
 			"run again; --dry-run says what it would do and does none of it.",
 		Args: cobra.NoArgs,
 		RunE: func(*cobra.Command, []string) error {
+			if a.onMac() {
+				return a.vzProxySetup()
+			}
 			changes, err := policy.ApplyProxy(a.c, dryRun)
 			for _, ch := range changes {
 				fmt.Printf("  %s\n", ch)
@@ -322,7 +398,27 @@ func (a *app) proxySetupCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "report what would change in Incus")
+	if a.onMac() {
+		cmd.Short = "Check this Mac is ready: witmproxy, able to run as you"
+		cmd.Long = "Checks that `witm` is on PATH. That is all a Mac needs: each guest's proxy\n" +
+			"is a LaunchAgent of yours, which rig start makes, and the guest reaches it\n" +
+			"through its holder, which needs no bridge, no firewall rule and no root.\n" +
+			"Changes nothing; safe to run again."
+	}
 	return cmd
+}
+
+// vzProxySetup is proxy setup on a Mac: there is nothing to make, only
+// witmproxy to find.
+func (a *app) vzProxySetup() error {
+	if err := proxy.WitmHasUserScope(); err != nil {
+		return err
+	}
+	witm, _ := proxy.Witm()
+	note("witmproxy at %s can run as you: each guest's proxy is a LaunchAgent of yours, which lives with your login session as the VMs' holders do", witm)
+	note("nothing else to set up on a Mac: each guest's holder relays its proxy's port, and its network is otherwise as it was")
+	note("next: guest.proxy.credentials in a rig.yaml, then rig apply -f and rig start; rig doctor <vm> checks it all")
+	return nil
 }
 
 func (a *app) proxyStatusCmd() *cobra.Command {
@@ -332,7 +428,9 @@ func (a *app) proxyStatusCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(*cobra.Command, []string) error {
 			row := func(k, v string) { fmt.Printf("  %-12s %s\n", k, v) }
-			if _, err := a.c.Network(policy.ProxyNetwork); err != nil {
+			if a.onMac() {
+				row("network", "none: each guest reaches its proxy at "+vz.Gateway.String()+", on the port its record holds, through its holder")
+			} else if _, err := a.c.Network(policy.ProxyNetwork); err != nil {
 				row("network", policy.ProxyNetwork+" missing:  rig proxy setup")
 			} else {
 				row("network", policy.ProxyNetwork+" ("+policy.ProxySubnet()+"; the proxies at "+policy.ProxyAddr+", ports "+policy.ProxyPortRange()+")")
@@ -343,19 +441,23 @@ func (a *app) proxyStatusCmd() *cobra.Command {
 				witm, _ := proxy.Witm()
 				row("witmproxy", witm+" (user scope)")
 			}
-			if on, known := proxy.Linger(); known && !on {
-				row("linger", "off: the proxies stop when you log out;  rig proxy setup")
-			} else if known {
-				row("linger", "on")
+			// On a Mac a LaunchAgent lives with the login session, as the
+			// VMs' holders do: there is nothing to linger.
+			if !a.onMac() {
+				if on, known := proxy.Linger(); known && !on {
+					row("linger", "off: the proxies stop when you log out;  rig proxy setup")
+				} else if known {
+					row("linger", "on")
+				}
 			}
-			if ports.HostFirewall() {
+			if !a.onMac() && ports.HostFirewall() {
 				if n := proxy.RecentlyBlocked(); n > 0 {
 					row("firewall", fmt.Sprintf("ufw dropped %d packet(s) from guests to their proxies in the last 10 minutes;  rig proxy setup admits them", n))
 				} else {
 					row("firewall", "ufw is active; no drops from guests in the last 10 minutes (rig proxy setup admits their proxy ports)")
 				}
 			}
-			instances, err := a.c.Instances()
+			instances, err := a.b.Instances()
 			if err != nil {
 				return err
 			}
@@ -368,15 +470,16 @@ func (a *app) proxyStatusCmd() *cobra.Command {
 					continue
 				}
 				any = true
-				ip := policy.ProxyIPOf(inst)
-				pi := proxy.InstanceFor(inst.Name, ip)
+				pi, ok := a.proxyInstanceOf(inst)
 				seen[pi.Name()] = true
 				detail := proxy.DescribeRecord(record)
 				if inst.Config[proxy.EgressKey] == manifest.EgressInternet {
 					detail += "; egress: internet"
 				}
 				switch {
-				case ip == "":
+				case !ok && a.onMac():
+					detail += "; no proxy port recorded:  rig apply -f"
+				case !ok:
 					detail += "; no NIC on " + policy.ProxyNetwork + ":  rig apply -f, with the VM stopped"
 				case !pi.Installed():
 					detail += "; proxy not made yet (rig start does)"
@@ -419,11 +522,11 @@ func (a *app) proxyLogCmd() *cobra.Command {
 			if err := a.requireInstance(args[0]); err != nil {
 				return err
 			}
-			inst, _, err := a.c.Instance(args[0])
+			inst, _, err := a.b.Instance(args[0])
 			if err != nil {
 				return err
 			}
-			pi := proxy.InstanceFor(inst.Name, policy.ProxyIPOf(inst))
+			pi, _ := a.proxyInstanceOf(inst)
 			if !pi.Installed() {
 				return fmt.Errorf("%s has no proxy yet; rig start makes it when the manifest proxies credentials", inst.Name)
 			}
@@ -433,4 +536,143 @@ func (a *app) proxyLogCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "keep printing as it happens")
 	cmd.Flags().IntVarP(&lines, "lines", "n", 100, "how many recent lines")
 	return cmd
+}
+
+// --- doctor ------------------------------------------------------------------
+
+// doctorProxy is doctor's part for proxied credentials, on either backend:
+// what the record asks, and whether the guest's proxy is there and running
+// with rig's plugin in it. The values never print. It returns what the
+// record proxies, for doctorProxyGuest; nil when it proxies nothing or
+// cannot be read.
+func (a *app) doctorProxy(inst *incus.Instance, check func(string, bool, string), info func(string, string)) map[string][]string {
+	name := inst.Name
+	proxied, err := proxy.Decode(inst.Config[proxy.InstanceKey])
+	if err != nil {
+		check("proxied credentials", false, err.Error())
+		return nil
+	}
+	if len(proxied) == 0 {
+		return nil
+	}
+	asked := proxy.DescribeRecord(proxied)
+	pi, ok := a.proxyInstanceOf(inst)
+	if a.onMac() {
+		detail := "none recorded:  rig apply -f"
+		if ok {
+			detail = fmt.Sprintf("%d: %s:%d in the guest, which its holder relays to 127.0.0.1:%d here", pi.ProxyPort(), vz.Gateway, pi.ProxyPort(), pi.ProxyPort())
+		}
+		check("proxy port", ok, detail)
+		// What the bridge's pinned address gives on Linux, loopback cannot.
+		info("proxy source", "the proxy sees the holder at 127.0.0.1, so a leaked stand-in works from any process on this Mac, any user's, as well as from the guest (on Linux, from the guest alone)")
+	} else {
+		check("proxy nic", ok, firstNonEmpty(pi.IP, "none on "+policy.ProxyNetwork+":  rig apply -f, with the VM stopped"))
+	}
+	if inst.Config[proxy.EgressKey] == manifest.EgressInternet {
+		info("proxy egress", "internet: everything the isolated NIC may reach, through the proxy too; this host and the LAN refused")
+	} else {
+		info("proxy egress", "the credentials' hosts only (guest.proxy.egress: internet widens it)")
+	}
+	if err := proxy.WitmHasUserScope(); err != nil {
+		check("witmproxy", false, lastLine(err.Error()))
+		return proxied
+	}
+	if !ok {
+		return proxied
+	}
+	// A Mac's proxies are LaunchAgents, which live with the login session as
+	// the holders do, and no host firewall sits between a guest and its
+	// proxy there: its holder dials it.
+	if !a.onMac() {
+		if on, known := proxy.Linger(); known && !on {
+			info("linger", "off: the proxies stop when you log out;  rig proxy setup")
+		}
+		// The host's firewall sits between a guest and its proxy; its
+		// status needs root, the kernel log does not.
+		if ports.HostFirewall() {
+			if n := proxy.RecentlyBlocked(); n > 0 {
+				check("host firewall", false, fmt.Sprintf("ufw dropped %d packet(s) from guests to their proxies in the last 10 minutes;  rig proxy setup admits them:  %s", n, proxy.UFWRule()))
+			} else {
+				info("host firewall", "ufw is active; no drops from guests in the last 10 minutes (rig proxy setup admits their proxy ports)")
+			}
+		}
+	}
+	switch {
+	case !pi.Installed() && !inst.Running():
+		info("proxy", pi.Name()+" at "+pi.ProxyBind()+" (made at start)")
+	case !pi.Installed():
+		check("proxy", false, pi.Name()+" was never made:  rig creds "+name+" <env-file>")
+	case !pi.Running() && !inst.Running():
+		info("proxy", pi.Name()+" at "+pi.ProxyBind()+" (stopped with the VM)")
+	case !pi.Running():
+		check("proxy", false, pi.Name()+" is not running while the VM is:  rig creds "+name+" <env-file>;  rig proxy log "+name)
+	default:
+		c, err := pi.Connect()
+		if err != nil {
+			check("proxy", false, lastLine(err.Error()))
+			break
+		}
+		check("proxy", true, pi.Name()+" at "+pi.ProxyBind())
+		if p, err := c.RigPlugin(); err != nil || p == nil {
+			check("proxy plugin", false, proxy.PluginID+" is not in it:  rig creds "+name+" <env-file>")
+		} else if !p.Enabled {
+			check("proxy plugin", false, proxy.PluginID+" "+p.Version+" is disabled:  rig creds "+name+" <env-file>")
+		} else {
+			check("proxy plugin", true, proxy.PluginID+" "+p.Version)
+		}
+		check("proxied credentials", true, asked)
+	}
+	return proxied
+}
+
+// doctorProxyGuest is what doctor asks a running guest that proxies
+// credentials. Configured is not proven: its way to its proxy must answer, a
+// request to each proxied host must show the proxy's certificate (so it went
+// through the proxy), and a host the manifest does not name must be refused,
+// or carried when guest.proxy.egress says so.
+func (a *app) doctorProxyGuest(inst *incus.Instance, proxied map[string][]string, check func(string, bool, string), info func(string, string)) {
+	name := inst.Name
+	pi, ok := a.proxyInstanceOf(inst)
+	if ok {
+		label, probe := "proxy nic in guest", proxy.GuestNICProbe(pi.IP)
+		if a.onMac() {
+			label, probe = "proxy port in guest", proxy.GuestGatewayProbe(vz.Gateway.String(), pi.ProxyPort())
+		}
+		out, err := a.b.Exec(name, probe, incus.ExecOpts{Timeout: 30 * time.Second})
+		check(label, err == nil, lastLine(strings.TrimSpace(out)))
+	}
+	probed := map[string]bool{}
+	for _, v := range sortedKeys(proxied) {
+		e, err := manifest.ParseEndpoint(proxied[v][0])
+		if err != nil || strings.HasPrefix(e.Host, "*.") {
+			continue // a wildcard names no one host to fetch from
+		}
+		host := e.Host
+		if probed[host] {
+			continue
+		}
+		probed[host] = true
+		out, err := a.b.Exec(name, proxy.GuestProbe(pi.ProxyURL(), host), incus.ExecOpts{Timeout: 45 * time.Second})
+		var exit *incus.ExitError
+		if errors.As(err, &exit) && exit.Code == 2 {
+			info("proxy for "+host, lastLine(out)+" (not proven; rebuild the image for curl)")
+			continue
+		}
+		check("proxy for "+host, err == nil, lastLine(firstNonEmpty(strings.TrimSpace(out), "intercepted")))
+	}
+	if !ok {
+		return
+	}
+	internet := inst.Config[proxy.EgressKey] == manifest.EgressInternet
+	label := "proxy refuses the rest"
+	if internet {
+		label = "proxy to the internet"
+	}
+	out, err := a.b.Exec(name, proxy.GuestEgressProbe(pi.ProxyURL(), internet), incus.ExecOpts{Timeout: 45 * time.Second})
+	var exit *incus.ExitError
+	if errors.As(err, &exit) && exit.Code == 2 {
+		info(label, lastLine(out)+" (not proven)")
+	} else {
+		check(label, err == nil, lastLine(firstNonEmpty(strings.TrimSpace(out), "ok")))
+	}
 }

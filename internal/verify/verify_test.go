@@ -1,7 +1,11 @@
 package verify
 
 import (
+	"errors"
+	"fmt"
+	"os/exec"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -217,5 +221,43 @@ func TestAControlIsRetriedButOnlyUntilItAnswers(t *testing.T) {
 	reach, detail, n := retryControl(3, probe)
 	if reach == Reachable || n != 3 || detail != "dropped" {
 		t.Errorf("got %v, %q after %d tries; want unreachable after 3", reach, detail, n)
+	}
+}
+
+// A backend with its own agent in the guest probes through it, for every
+// mechanism, and is handed the target as given.
+func TestAProbeHookTakesEveryProbe(t *testing.T) {
+	var got []string
+	r := &Runner{Probe: func(m Mechanism, ip string, port int) (Reach, string) {
+		got = append(got, fmt.Sprintf("%s %s %d", m, ip, port))
+		return Blocked, "no answer"
+	}}
+	for _, m := range []Mechanism{TCP, ICMP, DNS} {
+		if reach, _ := r.probeGuest(m, "192.0.2.1", 80); reach != Blocked {
+			t.Errorf("%s: %v", m, reach)
+		}
+	}
+	if want := "tcp 192.0.2.1 80,icmp 192.0.2.1 80,dns 192.0.2.1 80"; strings.Join(got, ",") != want {
+		t.Errorf("probes %q, want %q", got, want)
+	}
+}
+
+// A check whose pass is an empty listing must not pass because the command
+// that lists is missing: on a macOS guest, `ip` is, and an empty $(ip ...)
+// once read as "no global IPv6 address".
+func TestAListingCheckWithoutItsCommandIsUnproven(t *testing.T) {
+	const missing = "rig-verify-no-such-command"
+	bare := exec.Command("/bin/sh", "-c", `[ -z "$(`+missing+` 2>/dev/null)" ]`)
+	if err := bare.Run(); err != nil {
+		t.Fatalf("the unguarded check should pass vacuously (the hazard), got %v", err)
+	}
+	guarded := exec.Command("/bin/sh", "-c", needs(missing, `[ -z "$(`+missing+` 2>/dev/null)" ]`))
+	err := guarded.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 127 {
+		t.Fatalf("guarded: %v, want exit 127, which guest() reads as a missing probe command", err)
+	}
+	if out, err := exec.Command("/bin/sh", "-c", needs("sh", "true")).CombinedOutput(); err != nil {
+		t.Fatalf("a present command must not stop the check: %v %s", err, out)
 	}
 }

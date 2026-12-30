@@ -1,7 +1,6 @@
 package verify
 
 import (
-	"bufio"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -91,58 +90,23 @@ func hostAddressesInRejectRanges() []string {
 // side of this host the LAN and the internet see.
 func DefaultRoute() (iface, gateway string) { return defaultRoute() }
 
-// defaultRoute reads the interface and gateway of the default route.
-func defaultRoute() (iface, gateway string) {
-	f, err := os.Open("/proc/net/route")
-	if err != nil {
-		return "", ""
-	}
-	defer f.Close()
-
-	scan := bufio.NewScanner(f)
-	scan.Scan() // header
-	for scan.Scan() {
-		fields := strings.Fields(scan.Text())
-		if len(fields) < 3 || fields[1] != "00000000" {
-			continue
-		}
-		if ip := hexLEToIP(fields[2]); ip != "" {
-			return fields[0], ip
-		}
-	}
-	return "", ""
-}
-
 // lanPeer picks a neighbour that is not the gateway and that this host can
-// actually reach, so the check has something to prove.
+// actually reach, so the check has something to prove. The neighbours come
+// from this system's table of them (route_linux.go, route_darwin.go).
 func lanPeer(iface, gateway string) string {
-	f, err := os.Open("/proc/net/arp")
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-
-	scan := bufio.NewScanner(f)
-	scan.Scan() // header
 	tried := 0
-	for scan.Scan() && tried < 8 {
-		fields := strings.Fields(scan.Text())
-		// IP, HW type, flags, HW address, mask, device. Flags 0x0 is an
-		// incomplete entry — an address nothing answered for.
-		if len(fields) < 6 || fields[2] == "0x0" {
-			continue
-		}
-		if iface != "" && fields[5] != iface {
-			continue
-		}
-		if fields[0] == gateway {
+	for _, ip := range neighbours(iface) {
+		if ip == gateway {
 			continue
 		}
 		// A short timeout, and a bounded number of candidates: a table full of
 		// stale entries must not make discovery take longer than the checks.
+		if tried >= 8 {
+			break
+		}
 		tried++
-		if ok, _ := hostICMP(fields[0], time.Second); ok {
-			return fields[0]
+		if ok, _ := hostICMP(ip, time.Second); ok {
+			return ip
 		}
 	}
 	return ""
@@ -163,7 +127,7 @@ func lanPeer(iface, gateway string) string {
 // sufficient — a peer may drop echo requests — so each candidate is pinged,
 // with a short timeout and a bounded count, as lanPeer does.
 func tailnetPeer(own []string) string {
-	out, err := exec.Command("tailscale", "status", "--json").Output()
+	out, err := exec.Command(tailscaleCLI(), "status", "--json").Output()
 	if err != nil {
 		return ""
 	}
@@ -197,6 +161,18 @@ func tailnetPeer(own []string) string {
 		}
 	}
 	return ""
+}
+
+// tailscaleCLI is the tailscale command: on PATH, or inside the Mac app,
+// which puts none there.
+func tailscaleCLI() string {
+	const app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+	if _, err := exec.LookPath("tailscale"); err != nil {
+		if _, err := os.Stat(app); err == nil {
+			return app
+		}
+	}
+	return "tailscale"
 }
 
 // dockerTargets lists container IP:port pairs. Outcome checks only — see

@@ -1,7 +1,8 @@
 # Working in this repo
 
 rig runs isolated NixOS VMs on Incus and grants each one only the host
-resources it declares: devices, ports, volumes, pinned CPUs, input. `README.md`
+resources it declares: devices, ports, volumes, pinned CPUs, input. On a Mac
+it runs them, and macOS guests, through Virtualization.framework instead. `README.md`
 is the user-facing overview, `docs/RUNBOOK.md` sets a host up,
 `docs/DEV_NOTES.md` holds the facts and failure modes the code depends on, and
 `docs/DESIGN.md` the decisions and their history. `rig <verb> --help` is the
@@ -16,6 +17,11 @@ make generate          # schema/rig.schema.json and README's field table, from i
 make test-integration  # real Incus and a real card; destructive, refuses if anything is up
 make plugin            # rebuild and sign plugin/ (Rust, wasm32-wasip2, wasmsign2); the result is committed
 ```
+
+On a Mac, `make` also builds rig-guestd for each guest system (embedded from
+`internal/vz/guestdbin`) and signs rig with the virtualization entitlement,
+without which the framework runs nothing; `go build` alone gives a rig that
+`rig start` refuses.
 
 Go 1.26, one module. Changes under `base/` reach a VM only through `rig image
 build` and recreating the VM (`rig delete -f`, then `rig apply -f`; volumes
@@ -62,9 +68,13 @@ survive). Nix sees only files git knows about, so `git add` a new file under
 | `internal/verify` | probing a live guest |
 | `internal/agent`, `creds`, `pushguard`, `pullguard` | the agent unit, the harness interface (`agent/claudecode` implements it) and the signed channel (`agent/guest` its guest half, `agent/operator` the host's keys, `agent/guestbin` the embedded guest build); credential injection; push's and pull's overwrite guards |
 | `internal/proxy` | credentials the guest never holds: the rules, the guest's half, each guest's witmproxy instance and its API |
-| `internal/incus`, `vsock` | the Incus REST client; AF_VSOCK |
+| `internal/backend` | what a host's VM backend does: Incus implements it, and `internal/vz` |
+| `internal/incus`, `vsock`, `tty` | the Incus REST client; AF_VSOCK; terminal ioctls, per host OS |
+| `internal/vz` | the Mac's backend: the store (records, images, volumes), lifecycle, the holder's control protocol; `vz/holder` holds one VM under launchd, `vz/macos` makes macOS images, `vz/apfs` is Lima's (vendored), `vz/guestdbin` the embedded rig-guestd |
+| `internal/netstack` | a Mac VM's network: gvisor in the holder, judging every dial; DHCP and DNS |
+| `internal/guestd`, `cmd/rig-guestd` | rig's agent in a Mac's guests (exec, files, probes, dials, volumes), over vsock |
 | `plugin/` | rig's witmproxy plugin (Rust, `@joinezco/rig`); its signed build is embedded from `internal/proxy/plugin` |
-| `base/` | the guest image flake: `base.nix`, and opt-in `nvidia`, `docker`, `desktop` modules |
+| `base/` | the guest image flake: `base.nix`, and opt-in `nvidia`, `docker`, `desktop` modules; `vz.nix` makes it a disk a Mac boots |
 | `project-template/` | what `rig init` writes: a `rig.yaml` and a guest flake |
 | `examples/cuda-agent/` | a GPU VM for an unattended agent |
 | `integration/` | build-tagged tests against real Incus |

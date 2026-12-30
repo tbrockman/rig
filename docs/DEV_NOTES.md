@@ -328,3 +328,76 @@ From running a DAW with a passed-through USB audio interface.
   `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`. The watcher logs the unit going
   inactive, but no event of its own names "exited without done".
 
+## Virtualization.framework (from 28 December 2026)
+
+- **4 KiB-page Linux guests may lose kernel memory.** On macOS 26.6 with Linux
+  6.18, one guest panicked with a corrupted stack and one of 28 soak boots
+  oopsed on a NULL in an rbtree. onexay/msl#42 saw the same under host memory
+  pressure: 8 of 8 runs crashed with 4 KiB pages, 0 of 2 with 16 KiB. Ours
+  may be another fault: one guest of each kind, run side by side through three
+  20 GB squeezes of the host, came out clean. macOS had evicted only about
+  0.6 GB of each, so that rules nothing out. The test was a host process
+  taking 20 GB, three times, with both guests busy; none has crashed since.
+- **A rebooting guest still counts as running.** The framework restarts it in
+  place, after a panic too (`panic=5`), and a vsock connect while nothing
+  listens never returns. Bound it; rig-guestd's boot id says it rebooted.
+- **The Local Network prompt follows the binary.** An ad-hoc signature's
+  identifier changes with each build, and macOS then treats it as a new
+  program. Until it is allowed, the holder may not reach the LAN, which makes
+  `verify`'s control fail rather than its block pass.
+- **A sleeping Mac stops the guests and any probe in flight**; a check that
+  spans a sleep looks hung.
+- **A Linux builder on a Mac has no `/dev/kvm`**, so the usual `qemuImage`
+  build cannot be expected to work there. systemd-repart needs no VM.
+- **gvisor in promiscuous mode answers ARP for every address**, so dhcpcd's
+  RFC 5227 probe finds its offered lease taken ("DAD detected") and never
+  configures. The netstack answers only for the gateway.
+- **gvisor hands its own broadcasts back** (its DHCP replies) to its UDP
+  forwarder. One from the gateway's address is its own.
+- **Local Network privacy fails a LAN connect with `EHOSTUNREACH`**, "no route
+  to host", the default gateway excepted. Under launchd the setting is rig's;
+  run from a terminal, the terminal's.
+- **A unix socket's path is at most 103 bytes.** `t.TempDir()` under
+  `/var/folders` leaves too little for a holder's socket, so tests use `/tmp`,
+  and rig refuses a `RIG_HOME` too long for one.
+- **`Fd()` makes an `*os.File` blocking**, after which its deadlines and a
+  close no longer wake a reader. Shut a socket down or set a terminal's size
+  through `SyscallConn().Control`.
+- **The host's end of a framework vsock connection cannot half-close**:
+  `VirtioSocketConnection` hides the unix socket under it. rig-guestd's dial
+  carries the client's end as a frame.
+- **A published port goes through the guest's own firewall**, as on Incus:
+  NixOS's drops it until `networking.firewall.allowedTCPPorts` opens it.
+- **A macOS guest cannot read the virtiofs share from its daemon** ("Operation
+  not permitted"), though it runs a program from it: its privacy controls
+  treat it as a network volume. `/sbin/mount_virtiofs` mounts it; the console
+  is `/dev/tty.virtio`.
+- **A macOS disk's Data volume mounts on the host without root** with
+  `hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage` and
+  `mount -t apfs -o noowners,nobrowse`, but what is written there is stored
+  as uid 99, and launchd ignores a daemon that is not root's; the owner is
+  then set in the inodes of the unmounted container (`internal/vz/apfs`).
+- **The framework runs two macOS guests at a time**, and refuses a third only
+  once it is booting.
+- **`nohup` fails in a macOS guest's daemon context**: "can't detach from
+  console", exit 127. Background with `( ... ) &`.
+- **witmproxy on a Mac** (0.0.8, 30 December 2026): no release binary but
+  Linux's; `cargo install --path src/apps/witmproxy` from its repository
+  builds it with nixpkgs' cargo in six minutes. `--user` is the only scope
+  there, its state is `~/.witmproxy/instances/<name>` whatever XDG says, and
+  the job is a LaunchAgent `co.ez.witmproxy.<name>` with `RunAtLoad` and
+  `KeepAlive` on failure: it starts at login, holding no rules, since every
+  stop empties them first. `launchctl print gui/<uid>/<label>` gives a job's
+  own state on the line one tab in; nested sections have their own.
+- **A Mac guest's proxy sees 127.0.0.1**, the holder, for every guest and for
+  any other process on the Mac: a stand-in sent from the Mac itself was
+  replaced by the real value, as from the guest.
+- **macOS has had `mount_tmpfs` since 11**, a guest's too: as root,
+  `mount_tmpfs -s 1m /private/var/run/rig` works, and `mount` then says
+  `tmpfs on /private/var/run/rig (tmpfs, local)`, which is what rig checks
+  for before it writes credentials there.
+- **A macOS guest ignores the framework's stop request**: a press of its
+  power button, at the login window, shuts nothing down. `shutdown -h now`
+  from rig-guestd stops it in five seconds. Once, a stop request stalled
+  inside the framework for 4m44s before the timeout began (a guest up seven
+  minutes); it did not recur in three tries.

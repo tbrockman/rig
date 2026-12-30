@@ -6,9 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // guest stands in for the guest's copy of a file, and counts transfers: the
@@ -41,7 +42,7 @@ func needXattrs(t *testing.T) {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "probe")
 	os.WriteFile(p, nil, 0o644)
-	if err := syscall.Setxattr(p, attr, []byte("x"), 0); err != nil {
+	if err := unix.Setxattr(p, attr, []byte("x"), 0); err != nil {
 		t.Skipf("no user xattrs on %s: %v", filepath.Dir(p), err)
 	}
 }

@@ -46,7 +46,7 @@ func sha256Hex(b []byte) string {
 func (a *app) put(name, guestPath string, data []byte, mode os.FileMode) error {
 	dir, file := path.Split(guestPath)
 	tmp := dir + "." + file + ".tmp"
-	if err := a.c.WriteFile(name, tmp, data, mode); err != nil {
+	if err := a.b.WriteFile(name, tmp, data, mode); err != nil {
 		return err
 	}
 	if out, err := a.exec(name, "mv -f -- "+shellQuote([]string{tmp, guestPath})); err != nil {
@@ -68,7 +68,7 @@ func (a *app) openChannel(name string) (*channel, error) {
 	if err := a.requireInstance(name); err != nil {
 		return nil, err
 	}
-	inst, _, err := a.c.Instance(name)
+	inst, _, err := a.b.Instance(name)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +112,7 @@ func (a *app) deliver(ch *channel, kind, id, body string) (agent.Envelope, error
 	if err != nil {
 		return e, err
 	}
-	if err := a.c.Mkdir(ch.name, agent.InboxDir, 0o700); err != nil {
+	if err := a.b.Mkdir(ch.name, agent.InboxDir, 0o700); err != nil {
 		return e, err
 	}
 	return e, a.put(ch.name, fmt.Sprintf("%s/%012d%s", agent.InboxDir, e.Seq, agent.EnvelopeExt), data, 0o600)
@@ -328,7 +328,7 @@ func (a *app) agentBriefCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			inst, _, err := a.c.Instance(name)
+			inst, _, err := a.b.Instance(name)
 			if err != nil {
 				return err
 			}
@@ -372,7 +372,7 @@ func (a *app) agentBriefCmd() *cobra.Command {
 				return err
 			}
 			if o.PromptFile != rec.PromptFile {
-				if err := a.c.SetConfigKey(name, agent.OptionKey("prompt-file"), o.PromptFile); err != nil {
+				if err := a.b.SetConfigKey(name, agent.OptionKey("prompt-file"), o.PromptFile); err != nil {
 					return err
 				}
 			}
@@ -490,7 +490,7 @@ func (a *app) agentWatchCmd() *cobra.Command {
 			var readings []agent.Reading
 			down := false
 			for {
-				inst, _, err := a.c.Instance(name)
+				inst, _, err := a.b.Instance(name)
 				raw := ""
 				if follow && err == nil && !inst.Running() {
 					note("%s stopped; its watch ends with it", name)

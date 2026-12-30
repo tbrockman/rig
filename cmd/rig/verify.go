@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -33,15 +34,23 @@ func (a *app) verifyCmd() *cobra.Command {
 			if err := a.requireInstance(name); err != nil {
 				return err
 			}
-			addr, err := verify.BridgeAddress(a.c, name, bridge)
-			if err != nil {
-				return err
-			}
-
 			out := os.Stdout
-			r := &verify.Runner{
-				C: a.c, Instance: name, ACL: a.cfg.ACL, Bridge: addr,
-				AllowGaps: allowGaps, Out: out,
+			var r *verify.Runner
+			if a.onMac() {
+				if bridge != "" {
+					return errors.New("--bridge is for Incus: on a Mac the guest's resolver is its gateway")
+				}
+				r = a.vzVerifier(name)
+				r.AllowGaps, r.Out = allowGaps, out
+			} else {
+				addr, err := verify.BridgeAddress(a.c, name, bridge)
+				if err != nil {
+					return err
+				}
+				r = &verify.Runner{
+					C: a.b, Instance: name, ACL: a.cfg.ACL, Bridge: addr,
+					AllowGaps: allowGaps, Out: out,
+				}
 			}
 			if asJSON {
 				r.Out = nil
